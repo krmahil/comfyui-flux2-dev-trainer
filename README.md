@@ -1,247 +1,160 @@
-# ComfyUI Flux2 Dev
+# ComfyUI Flux2 Dev - LoRA Training & Inference
 
-A ComfyUI custom node for **Flux 2 Dev LoRA training and inference**. Train custom LoRA adapters on [Black Forest Labs FLUX.1-dev](https://huggingface.co/black-forest-labs/FLUX.1-dev) directly within ComfyUI.
-
-Part of the **ShortCircuit** automotive design workflow.
-
-> **Extensible Architecture**: Designed to support future model backends (Qwen Klein, etc.) with minimal changes.
+Custom ComfyUI nodes for **Flux 2 Dev** LoRA training and inference. Auto-caption your images, train a LoRA, and generate — all inside ComfyUI.
 
 ## Features
 
-- **Dataset Preparation**: Collect image-caption pairs directly in ComfyUI
-- **LoRA Training**: Fine-tune LoRA adapters with configurable rank, alpha, learning rate
-- **LoRA Loading**: Load trained LoRA weights with adjustable strength
-- **Image Generation**: Generate with Flux 2 Dev + LoRA in one node
-- **Mixed Precision**: BF16 training for memory efficiency
-- **Safetensors Export**: Portable LoRA weights in safetensors format
+- **Auto-Captioning**: Just provide a folder of images + trigger word. Florence-2 generates captions automatically.
+- **LoRA Training**: Fine-tune LoRA adapters on Flux 2 Dev with configurable rank, alpha, learning rate, and steps.
+- **LoRA Loading**: Load trained LoRA weights with adjustable strength.
+- **Image Generation**: Generate images using Flux 2 Dev with optional LoRA adapters.
 
 ## Nodes
 
-### 1. Flux2 Dev Dataset Prep
+| Node | Category | Description |
+|------|----------|-------------|
+| **Flux2 Dev Auto-Caption Dataset** | `flux2dev/training` | Auto-caption images from a folder using Florence-2 + trigger word |
+| **Flux2 Dev Dataset Prep (Manual)** | `flux2dev/training` | Manually add image-caption pairs one at a time |
+| **Flux2 Dev LoRA Trainer** | `flux2dev/training` | Fine-tune LoRA on your captioned dataset |
+| **Flux2 Dev LoRA Loader** | `flux2dev/lora` | Load trained LoRA weights into Flux 2 Dev |
+| **Flux2 Dev LoRA Generate** | `flux2dev/generate` | Generate images with Flux 2 Dev + optional LoRA |
 
-Prepare training data by accumulating image-caption pairs into named datasets.
+## Quick Start
 
-**Inputs:**
-| Input | Type | Description |
-|-------|------|-------------|
-| `image` | IMAGE | Training image |
-| `caption` | STRING | Image description with trigger word |
-| `dataset_name` | STRING | Name for the dataset (default: "default") |
-| `action` | ENUM | `add_sample`, `clear_dataset`, `show_info` |
-| `resolution` | INT | Target resolution (256-2048, default: 1024) |
-
-**Outputs:**
-| Output | Type | Description |
-|--------|------|-------------|
-| `status` | STRING | Operation result |
-| `sample_count` | INT | Number of samples in dataset |
-
-### 2. Flux2 Dev LoRA Trainer
-
-Fine-tune a LoRA adapter on the prepared dataset.
-
-**Inputs:**
-| Input | Type | Description |
-|-------|------|-------------|
-| `dataset_name` | STRING | Name of the prepared dataset |
-| `lora_name` | STRING | Output name for the LoRA weights |
-| `max_train_steps` | INT | Training steps (50-10000, default: 1000) |
-| `learning_rate` | FLOAT | Learning rate (default: 1e-4) |
-| `lora_rank` | INT | LoRA rank (1-128, default: 16) |
-| `lora_alpha` | INT | LoRA alpha (1-128, default: 16) |
-| `resolution` | INT | Training resolution (default: 1024) |
-| `train_batch_size` | INT | Batch size (default: 1) |
-| `gradient_accumulation_steps` | INT | Gradient accumulation (default: 1) |
-| `seed` | INT | Random seed (default: 42) |
-| `model_path` | STRING | Custom model path (optional) |
-
-**Outputs:**
-| Output | Type | Description |
-|--------|------|-------------|
-| `status` | STRING | Training report |
-| `lora_path` | STRING | Path to saved LoRA weights |
-| `steps_completed` | INT | Number of steps completed |
-
-### 3. Flux2 Dev LoRA Loader
-
-Load a trained LoRA adapter and apply it to the Flux model.
-
-**Inputs:**
-| Input | Type | Description |
-|-------|------|-------------|
-| `lora_name` | STRING | LoRA name or path to .safetensors |
-| `lora_strength` | FLOAT | LoRA weight strength (0.0-2.0, default: 1.0) |
-| `model_path` | STRING | Custom model path (optional) |
-
-**Outputs:**
-| Output | Type | Description |
-|--------|------|-------------|
-| `pipeline` | MODEL | Modified pipeline with LoRA |
-| `status` | STRING | Load status |
-
-### 4. Flux2 Dev LoRA Generate
-
-Generate images using Flux 2 Dev with optional LoRA.
-
-**Inputs:**
-| Input | Type | Description |
-|-------|------|-------------|
-| `prompt` | STRING | Image description |
-| `width` | INT | Output width (default: 1024) |
-| `height` | INT | Output height (default: 1024) |
-| `num_inference_steps` | INT | Denoising steps (default: 28) |
-| `guidance_scale` | FLOAT | Classifier-free guidance (default: 3.5) |
-| `pipeline` | MODEL | Optional: pipeline from LoRA Loader |
-| `seed` | INT | Random seed (-1 for random) |
-| `negative_prompt` | STRING | Optional negative prompt |
-| `model_path` | STRING | Custom model path (optional) |
-
-**Outputs:**
-| Output | Type | Description |
-|--------|------|-------------|
-| `image` | IMAGE | Generated image |
-| `generation_info` | STRING | Generation metadata |
-
-## Example Workflows
-
-### Train a LoRA from Scratch
-
-```
-┌─────────────┐     ┌────────────────────┐
-│ Load Image  │────▶│ Flux2 Dev Dataset  │
-│             │     │ Prep               │  (repeat for each training image)
-└─────────────┘     │ caption: "a sks    │
-                    │ car, red sports..."│
-                    │ action: add_sample │
-                    └────────────────────┘
-                              │
-                              ▼ (once all samples added)
-                    ┌────────────────────┐
-                    │ Flux2 Dev LoRA     │
-                    │ Trainer            │
-                    │ dataset: default   │
-                    │ steps: 1000        │
-                    │ rank: 16           │
-                    └────────────────────┘
-                              │
-                              ▼ lora_path
-                    ┌────────────────────┐     ┌──────────────┐
-                    │ Flux2 Dev LoRA     │────▶│ Flux2 Dev    │────▶ IMAGE
-                    │ Loader             │     │ LoRA Generate│
-                    │ strength: 1.0      │     │ "a sks car"  │
-                    └────────────────────┘     └──────────────┘
-```
-
-### Generate with Pre-Trained LoRA
-
-```
-┌───────────────────┐     ┌──────────────────┐
-│ Flux2 Dev LoRA    │────▶│ Flux2 Dev LoRA   │────▶ IMAGE
-│ Loader            │     │ Generate         │
-│ lora: my_car_lora │     │ prompt: "a sks   │
-│ strength: 0.8     │     │ car, futuristic" │
-└───────────────────┘     └──────────────────┘
-```
-
-## Installation
-
-### Prerequisites
-
-1. **Python 3.10+**
-2. **PyTorch >= 2.1.0** with CUDA support
-3. **VRAM**: 24GB+ recommended for training, 12GB+ for inference
-
-### Install the Node
-
-1. Navigate to ComfyUI custom nodes:
-   ```bash
-   cd ComfyUI/custom_nodes/
-   ```
-
-2. Clone:
-   ```bash
-   git clone https://github.com/krmahil/comfyui-flux2-dev.git
-   ```
-
-3. Install dependencies:
-   ```bash
-   pip install -r comfyui-flux2-dev/requirements.txt
-   ```
-
-4. Restart ComfyUI
-
-### Optional Dependencies
+### 1. Install
 
 ```bash
-# 8-bit Adam optimizer (reduce VRAM usage)
-pip install bitsandbytes>=0.41.0
-
-# Memory-efficient attention
-pip install xformers>=0.0.22
-
-# Experiment tracking
-pip install wandb>=0.16.0
-
-# Prodigy optimizer (adaptive learning rate)
-pip install prodigyopt>=1.0
+cd ComfyUI/custom_nodes
+git clone https://github.com/your-username/comfyui-flux2-dev.git
+cd comfyui-flux2-dev
+pip install -r requirements.txt
 ```
+
+### 2. Prepare Training Images
+
+Place 10-50 high-quality images of your subject in a folder (e.g., `C:/my_training_images/`).
+
+### 3. Run the Workflow
+
+Import one of the sample workflows from the `workflows/` folder:
+
+| Workflow | File | Description |
+|----------|------|-------------|
+| **Complete Pipeline** | `flux2_complete_pipeline.json` | End-to-end: auto-caption → train → load → generate |
+| **Training Only** | `flux2_lora_training.json` | Auto-caption images and train a LoRA |
+| **Inference Only** | `flux2_lora_inference.json` | Load a trained LoRA and generate images |
+
+### 4. Configure
+
+In the **Auto-Caption Dataset** node:
+- `folder_path`: Path to your image folder
+- `trigger_word`: Unique trigger word (e.g., `sks`, `ohwx`)
+- `dataset_name`: Name for the dataset
+
+In the **LoRA Trainer** node:
+- `dataset_name`: Same name as above
+- `lora_name`: Name for the output LoRA weights
+- `max_train_steps`: 500-2000 (more steps = more learning)
+- `learning_rate`: `1e-4` (default), `5e-5` for subtle changes
+
+### 5. Generate
+
+In the **LoRA Generate** node:
+- Include your trigger word in the prompt: `"a photo of sks car, racing on a track"`
+- Adjust LoRA strength: `0.7-1.0` usually works best
+
+## Sample Workflows
+
+### Training Pipeline
+```
+[Auto-Caption Dataset] → [LoRA Trainer]
+  folder_path: C:/images/    dataset_name: my_data
+  trigger_word: sks           lora_name: my_lora
+  caption_detail: detailed    steps: 1000
+```
+
+### Inference Pipeline
+```
+[LoRA Loader] → [LoRA Generate] → [Preview/Save]
+  lora_name: my_lora    prompt: "sks car on highway"
+  strength: 1.0         width: 1024, height: 1024
+```
+
+## Auto-Captioning Options
+
+| Option | Values | Description |
+|--------|--------|-------------|
+| `caption_detail` | `brief`, `detailed`, `more_detailed` | Level of caption detail |
+| `prefix_mode` | `trigger_comma`, `trigger_space`, `no_trigger` | How trigger word is prepended |
+| `caption_model` | `microsoft/Florence-2-base` | VLM model for captioning |
+
+**Example captions generated:**
+- Brief: `"sks, a red car"`
+- Detailed: `"sks, a red sports car parked on a city street at sunset"`
+- More Detailed: `"sks, a sleek red sports car with chrome wheels parked along a cobblestone city street during golden hour, with warm sunlight reflecting off the polished hood"`
 
 ## Training Tips
 
-1. **Dataset Size**: 10-50 images is a good starting point for concept LoRAs
-2. **Trigger Word**: Use a unique token like `sks` in all your captions
-3. **Resolution**: Match training resolution to your target output resolution
-4. **LoRA Rank**: Higher rank = more capacity but more VRAM. 16-32 is a sweet spot
-5. **Learning Rate**: Start with 1e-4 and reduce if loss is unstable
-6. **Steps**: ~100 steps per image is a reasonable baseline
+- **Images**: 10-50 high-quality, consistent subject. More is not always better.
+- **Resolution**: Match training resolution to generation resolution (default: 1024).
+- **Steps**: 500 for quick test, 1000-2000 for production quality.
+- **Learning Rate**: `1e-4` (aggressive), `5e-5` (conservative), `1e-5` (very subtle).
+- **LoRA Rank**: 16 (default), 32 for more capacity, 4-8 for lightweight.
+- **Trigger Word**: Use unique, rare tokens like `sks`, `ohwx`, `xyz123`.
+- **VRAM**: Auto-captioning uses ~1GB, training uses ~16-24GB.
 
 ## Directory Structure
 
 ```
 comfyui-flux2-dev/
-├── __init__.py              # Node registration
+├── __init__.py              # ComfyUI node registration
 ├── flux2_dev_node.py        # Node implementations
-├── pyproject.toml           # ComfyUI registry config
+├── pyproject.toml           # ComfyUI Registry config
 ├── setup.py                 # Package setup
 ├── requirements.txt         # Dependencies
 ├── .gitignore
-├── LICENSE
-├── README.md
-├── models/                  # (gitignored) Local model cache
-├── datasets/                # (gitignored) Training datasets
-│   └── <dataset_name>/
-│       ├── metadata.jsonl   # Image-caption pairs
-│       └── *.png            # Training images
-└── lora_outputs/            # (gitignored) Trained LoRA weights
-    └── <lora_name>/
-        ├── adapter_config.json
-        ├── adapter_model.safetensors
-        └── training_metadata.json
+├── LICENSE                  # MIT
+├── workflows/               # Sample ComfyUI workflows
+│   ├── flux2_complete_pipeline.json
+│   ├── flux2_lora_training.json
+│   └── flux2_lora_inference.json
+├── test/
+│   └── test_nodes.py        # Unit tests (186 assertions)
+├── datasets/                # Training datasets (auto-created)
+├── lora_outputs/            # Trained LoRA weights (auto-created)
+└── models/                  # Cached models (auto-created)
 ```
-
-## Roadmap
-
-- [x] Flux 2 Dev LoRA training
-- [x] LoRA loading & inference
-- [ ] Qwen Klein support
-- [ ] S3 upload for trained LoRAs
-- [ ] WandB experiment tracking integration
-- [ ] Multi-GPU training support
-- [ ] LoRA merging node
-- [ ] Training progress preview images
 
 ## Requirements
 
+### Core
 - Python 3.10+
-- PyTorch >= 2.1.0
+- PyTorch 2.0+ (with CUDA for GPU training)
 - diffusers >= 0.30.0
 - transformers >= 4.36.0
 - peft >= 0.7.0
-- accelerate >= 0.25.0
 - safetensors >= 0.4.0
-- Pillow >= 9.0.0
-- NumPy >= 1.24.0
+
+### Auto-Captioning
+- transformers (for Florence-2)
+- ~1GB VRAM for captioning
+
+### Training
+- GPU with 16-24GB VRAM recommended
+- bitsandbytes (optional, for 8-bit optimizers)
+
+## Roadmap
+
+- [x] Auto-captioning with Florence-2
+- [x] LoRA training on Flux 2 Dev
+- [x] LoRA loading and inference
+- [x] Sample ComfyUI workflows
+- [ ] Multi-GPU training support
+- [ ] WandB integration for training metrics
+- [ ] S3 upload for trained weights
+- [ ] DreamBooth training mode
+- [ ] ControlNet integration
 
 ## License
 
-MIT
+MIT License - see [LICENSE](LICENSE) for details.

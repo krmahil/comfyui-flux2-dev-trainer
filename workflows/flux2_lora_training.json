@@ -1,0 +1,180 @@
+{
+    "last_node_id": 3,
+    "last_link_id": 2,
+    "nodes": [
+        {
+            "id": 1,
+            "type": "Flux2DevAutoCaptionDataset",
+            "pos": [
+                100,
+                200
+            ],
+            "size": [
+                400,
+                280
+            ],
+            "flags": {},
+            "order": 0,
+            "mode": 0,
+            "outputs": [
+                {
+                    "name": "status",
+                    "type": "STRING",
+                    "links": [],
+                    "slot_index": 0
+                },
+                {
+                    "name": "sample_count",
+                    "type": "INT",
+                    "links": [],
+                    "slot_index": 1
+                },
+                {
+                    "name": "captions_preview",
+                    "type": "STRING",
+                    "links": [],
+                    "slot_index": 2
+                }
+            ],
+            "inputs": [],
+            "title": "1. Auto-Caption Dataset",
+            "properties": {
+                "Node name for S&R": "Flux2DevAutoCaptionDataset"
+            },
+            "widgets_values": [
+                "C:/path/to/your/training/images",
+                "sks",
+                "my_lora_dataset",
+                1024,
+                "microsoft/Florence-2-base",
+                "detailed",
+                "trigger_comma"
+            ],
+            "color": "#2a363b",
+            "bgcolor": "#3f5159"
+        },
+        {
+            "id": 2,
+            "type": "Flux2DevLoRATrainer",
+            "pos": [
+                600,
+                200
+            ],
+            "size": [
+                400,
+                380
+            ],
+            "flags": {},
+            "order": 1,
+            "mode": 0,
+            "outputs": [
+                {
+                    "name": "status",
+                    "type": "STRING",
+                    "links": [],
+                    "slot_index": 0
+                },
+                {
+                    "name": "lora_path",
+                    "type": "STRING",
+                    "links": [],
+                    "slot_index": 1
+                },
+                {
+                    "name": "steps_completed",
+                    "type": "INT",
+                    "links": [],
+                    "slot_index": 2
+                }
+            ],
+            "inputs": [],
+            "title": "2. Train LoRA",
+            "properties": {
+                "Node name for S&R": "Flux2DevLoRATrainer"
+            },
+            "widgets_values": [
+                "my_lora_dataset",
+                "my_flux2_lora",
+                1000,
+                0.0001,
+                16,
+                16,
+                1024,
+                1,
+                1,
+                42,
+                ""
+            ],
+            "color": "#2a363b",
+            "bgcolor": "#3f5159"
+        },
+        {
+            "id": 3,
+            "type": "ShowText|pysssss",
+            "pos": [
+                100,
+                550
+            ],
+            "size": [
+                400,
+                200
+            ],
+            "flags": {},
+            "order": 2,
+            "mode": 0,
+            "inputs": [
+                {
+                    "name": "text",
+                    "type": "STRING",
+                    "link": null
+                }
+            ],
+            "outputs": [],
+            "title": "Caption Preview",
+            "properties": {},
+            "widgets_values": [
+                ""
+            ]
+        }
+    ],
+    "links": [],
+    "groups": [
+        {
+            "title": "Flux2 Dev LoRA Training Pipeline",
+            "bounding": [
+                60,
+                100,
+                980,
+                520
+            ],
+            "color": "#3f789e",
+            "font_size": 24
+        },
+        {
+            "title": "INSTRUCTIONS",
+            "bounding": [
+                60,
+                650,
+                980,
+                250
+            ],
+            "color": "#8A8",
+            "font_size": 18
+        }
+    ],
+    "config": {},
+    "extra": {
+        "ds": {
+            "scale": 0.8,
+            "offset": [
+                0,
+                0
+            ]
+        },
+        "info": {
+            "name": "Flux2 Dev LoRA Training",
+            "description": "Auto-caption images from a folder and train a LoRA adapter on Flux 2 Dev.\n\nSteps:\n1. Set your image folder path and trigger word in the Auto-Caption node\n2. Run the Auto-Caption node first to build the dataset\n3. Verify captions in the preview\n4. Set training parameters in the Trainer node\n5. Run the Trainer node to fine-tune\n\nTips:\n- Use 10-50 high-quality images of your subject\n- Use a unique trigger word like 'sks' or 'ohwx'\n- Start with 500-1000 steps for small datasets\n- Use 'detailed' caption mode for best results\n- Lower learning rate (1e-5) for more subtle changes"
+        }
+    },
+    "version": 0.4
+}
