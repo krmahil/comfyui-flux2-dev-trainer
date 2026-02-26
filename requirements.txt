@@ -1,0 +1,21 @@
+# Core dependencies
+torch>=2.1.0
+torchvision>=0.16.0
+numpy>=1.24.0
+Pillow>=9.0.0
+safetensors>=0.4.0
+
+# Diffusion / LoRA training
+diffusers>=0.30.0
+transformers>=4.36.0
+peft>=0.7.0
+accelerate>=0.25.0
+
+# Optional: for advanced training features
+# bitsandbytes>=0.41.0       # 8-bit Adam optimizer
+# wandb>=0.16.0              # Experiment tracking
+# prodigyopt>=1.0            # Prodigy optimizer (adaptive LR)
+# xformers>=0.0.22           # Memory-efficient attention
+
+# S3 upload support (optional)
+# boto3>=1.28.0

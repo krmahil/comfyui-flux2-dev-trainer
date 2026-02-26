@@ -1,0 +1,14 @@
+[project]
+name = "comfyui-flux2-dev"
+description = "ComfyUI nodes for Flux 2 Dev LoRA training and inference"
+version = "0.1.0"
+license = "MIT"
+
+[project.urls]
+Repository = "https://github.com/krmahil/comfyui-flux2-dev"
+#  Used by Comfy Registry https://comfyregistry.org
+
+[tool.comfy]
+PublisherId = "mahilkr"
+DisplayName = "Flux2 Dev LoRA Training & Inference"
+Icon = ""
