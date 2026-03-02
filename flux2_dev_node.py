@@ -977,6 +977,30 @@ class Flux2DevLoRATrainerNode:
                 if vae_model:
                     print(f"[Flux2Dev] VAE loaded locally")
 
+            # ── Load CLIP-L text encoder from local file ──────────────────
+            clip_l_model = None
+            if clip_l_path:
+                print(f"[Flux2Dev] Loading CLIP-L from: {clip_l_path}")
+                try:
+                    from transformers import CLIPTextModel
+                    clip_l_model = CLIPTextModel.from_single_file(clip_l_path, torch_dtype=dtype)
+                    print(f"[Flux2Dev] CLIP-L loaded locally")
+                except Exception as e:
+                    print(f"[Flux2Dev] CLIP-L load error: {e}. Pipeline will download from HF.")
+                    clip_l_model = None
+
+            # ── Load T5 text encoder from local file ──────────────────────
+            t5_model = None
+            if t5_path:
+                print(f"[Flux2Dev] Loading T5 from: {t5_path}")
+                try:
+                    from transformers import T5EncoderModel
+                    t5_model = T5EncoderModel.from_single_file(t5_path, torch_dtype=dtype)
+                    print(f"[Flux2Dev] T5 loaded locally")
+                except Exception as e:
+                    print(f"[Flux2Dev] T5 load error: {e}. Pipeline will download from HF.")
+                    t5_model = None
+
             # ── Build pipeline ────────────────────────────────────────────
             pipeline_kwargs = {
                 "transformer": transformer_model,
@@ -985,6 +1009,10 @@ class Flux2DevLoRATrainerNode:
             }
             if vae_model is not None:
                 pipeline_kwargs["vae"] = vae_model
+            if clip_l_model is not None:
+                pipeline_kwargs["text_encoder"] = clip_l_model
+            if t5_model is not None:
+                pipeline_kwargs["text_encoder_2"] = t5_model
 
             print(f"[Flux2Dev] Building Flux2Pipeline from {DEFAULT_FLUX_MODEL} with local components...")
             try:
@@ -1004,11 +1032,12 @@ class Flux2DevLoRATrainerNode:
                     )
                 return (f"Error loading pipeline: {error_msg}", "", 0)
 
-            # Move components to device
+            # Keep text encoders and VAE on CPU to save VRAM — only the
+            # trainable transformer lives on GPU.
             if hasattr(pipe, 'text_encoder') and pipe.text_encoder is not None:
-                pipe.text_encoder.to(device)
+                pipe.text_encoder.to("cpu")
             if hasattr(pipe, 'text_encoder_2') and pipe.text_encoder_2 is not None:
-                pipe.text_encoder_2.to(device)
+                pipe.text_encoder_2.to("cpu")
             transformer_model = pipe.transformer.to(device)
 
             # ── Configure LoRA ────────────────────────────────────────────
@@ -1079,7 +1108,8 @@ class Flux2DevLoRATrainerNode:
                     torch.cuda.manual_seed_all(seed)
 
             transformer_model.train()
-            vae = pipe.vae.to(device)
+            # VAE and text encoders stay on CPU; only the transformer is on GPU.
+            vae = pipe.vae.to("cpu")
             vae.eval()
 
             global_step = 0
@@ -1092,22 +1122,24 @@ class Flux2DevLoRATrainerNode:
                     if global_step >= max_train_steps:
                         break
 
-                    pixel_values = batch["pixel_values"].to(device, dtype=dtype)
+                    pixel_values = batch["pixel_values"].to("cpu", dtype=dtype)
                     captions = batch["caption"]
 
                     with torch.no_grad():
+                        # Encode on CPU, then move latents to GPU
                         latents = vae.encode(pixel_values).latent_dist.sample()
-                        latents = latents * vae.config.scaling_factor
+                        latents = (latents * vae.config.scaling_factor).to(device, dtype=dtype)
 
                     with torch.no_grad():
+                        # Run text encoders on CPU, move embeddings to GPU
                         text_inputs = pipe.tokenizer(
                             captions,
                             padding="max_length",
                             max_length=pipe.tokenizer.model_max_length,
                             truncation=True,
                             return_tensors="pt",
-                        ).to(device)
-                        text_embeddings = pipe.text_encoder(**text_inputs)[0]
+                        ).to("cpu")
+                        text_embeddings = pipe.text_encoder(**text_inputs)[0].to(device, dtype=dtype)
 
                         text_inputs_2 = pipe.tokenizer_2(
                             captions,
@@ -1115,8 +1147,8 @@ class Flux2DevLoRATrainerNode:
                             max_length=pipe.tokenizer_2.model_max_length if hasattr(pipe.tokenizer_2, 'model_max_length') else 256,
                             truncation=True,
                             return_tensors="pt",
-                        ).to(device)
-                        pooled_text_embeddings = pipe.text_encoder_2(**text_inputs_2)[0]
+                        ).to("cpu")
+                        pooled_text_embeddings = pipe.text_encoder_2(**text_inputs_2)[0].to(device, dtype=dtype)
 
                     noise = torch.randn_like(latents)
                     timesteps = torch.randint(
