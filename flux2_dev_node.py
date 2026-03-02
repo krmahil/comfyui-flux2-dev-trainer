@@ -1001,11 +1001,22 @@ class Flux2DevLoRATrainerNode:
                     print(f"[Flux2Dev] T5 load error: {e}. Pipeline will download from HF.")
                     t5_model = None
 
+            # ── Move transformer to GPU now (before pipeline construction) ──
+            # We keep text encoders and VAE on CPU to save VRAM.
+            print(f"[Flux2Dev] Moving transformer to {device}...")
+            transformer_model = transformer_model.to(device)
+
             # ── Build pipeline ────────────────────────────────────────────
+            # Pass ignore_patterns so from_pretrained skips downloading the
+            # heavy transformer/VAE/text-encoder weight files that we already
+            # have locally.  Only config files, tokenizers, and scheduler are
+            # fetched from HF (a few MB at most).
             pipeline_kwargs = {
                 "transformer": transformer_model,
                 "torch_dtype": dtype,
                 "token": hf_token,
+                "ignore_patterns": ["**/transformer/**", "**/vae/**",
+                                    "**/text_encoder/**", "**/text_encoder_2/**"],
             }
             if vae_model is not None:
                 pipeline_kwargs["vae"] = vae_model
@@ -1014,7 +1025,7 @@ class Flux2DevLoRATrainerNode:
             if t5_model is not None:
                 pipeline_kwargs["text_encoder_2"] = t5_model
 
-            print(f"[Flux2Dev] Building Flux2Pipeline from {DEFAULT_FLUX_MODEL} with local components...")
+            print(f"[Flux2Dev] Building Flux2Pipeline (fetching only config/tokenizer from HF)...")
             try:
                 pipe = Flux2Pipeline.from_pretrained(
                     DEFAULT_FLUX_MODEL,
@@ -1032,13 +1043,15 @@ class Flux2DevLoRATrainerNode:
                     )
                 return (f"Error loading pipeline: {error_msg}", "", 0)
 
-            # Keep text encoders and VAE on CPU to save VRAM — only the
-            # trainable transformer lives on GPU.
+            # Ensure text encoders and VAE are on CPU (in case pipeline moved them)
             if hasattr(pipe, 'text_encoder') and pipe.text_encoder is not None:
                 pipe.text_encoder.to("cpu")
             if hasattr(pipe, 'text_encoder_2') and pipe.text_encoder_2 is not None:
                 pipe.text_encoder_2.to("cpu")
-            transformer_model = pipe.transformer.to(device)
+            if hasattr(pipe, 'vae') and pipe.vae is not None:
+                pipe.vae.to("cpu")
+            # Use our already-GPU transformer, not pipe.transformer
+            transformer_model = pipe.transformer
 
             # ── Configure LoRA ────────────────────────────────────────────
             lora_config = LoraConfig(
