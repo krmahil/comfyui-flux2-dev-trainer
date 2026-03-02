@@ -131,7 +131,7 @@ def test_input_types_detail():
     # Trainer node must have dataset_name, lora_name, max_train_steps, learning_rate
     tr_inputs = NODE_CLASS_MAPPINGS["Flux2DevLoRATrainer"].INPUT_TYPES()
     required = tr_inputs["required"]
-    for key in ["dataset_name", "lora_name", "max_train_steps", "learning_rate"]:
+    for key in ["transformer", "dataset_name", "lora_name", "max_train_steps", "learning_rate"]:
         assert_true(key in required, f"LoRATrainer requires '{key}'")
     # Check optional params exist
     optional = tr_inputs.get("optional", {})
@@ -362,6 +362,7 @@ def test_trainer_node_validation():
 
     # Empty dataset should return error
     status, path, steps = node.train(
+        transformer="nonexistent_model.safetensors",
         dataset_name="_nonexistent_test_ds_",
         lora_name="test_lora",
         max_train_steps=10,
@@ -506,27 +507,26 @@ def test_autocaption_node_validation():
         assert_true(key in optional, f"AutoCaption optional has '{key}'")
     print("  ok AutoCaption has all required + optional inputs")
 
-    # RETURN_TYPES should have 3 outputs
-    assert_eq(len(node.RETURN_TYPES), 3, "AutoCaption returns 3 outputs")
-    assert_eq(node.RETURN_NAMES, ("status", "sample_count", "captions_preview"), "AutoCaption return names")
+    # RETURN_TYPES should have 4 outputs
+    assert_eq(len(node.RETURN_TYPES), 4, "AutoCaption returns 4 outputs")
+    assert_eq(node.RETURN_NAMES, ("status", "sample_count", "captions_preview", "dataset_name"), "AutoCaption return names")
     print("  ok AutoCaption return types correct")
 
     # Empty folder_path -> error
-    status, count, preview = node.build_dataset("", "sks", "test")
+    status, count, preview, ds_name = node.build_dataset("", "sks", "test")
     assert_true("error" in status.lower(), "empty folder_path returns error")
     print(f"  ok empty folder blocked: '{status}'")
 
     # Empty trigger_word -> error
-    status, count, preview = node.build_dataset("C:/fake", "", "test")
+    status, count, preview, ds_name = node.build_dataset("C:/fake", "", "test")
     assert_true("error" in status.lower(), "empty trigger_word returns error")
     print(f"  ok empty trigger blocked: '{status}'")
 
     # Non-existent folder -> error
-    status, count, preview = node.build_dataset("C:/definitely_not_a_real_folder_xyz", "sks", "test")
+    status, count, preview, ds_name = node.build_dataset("C:/definitely_not_a_real_folder_xyz", "sks", "test")
     assert_true("error" in status.lower(), "non-existent folder returns error")
     assert_eq(count, 0, "count is 0 for missing folder")
     print(f"  ok missing folder blocked: '{status[:80]}...'")
-
     # _scan_folder with empty temp dir -> empty list
     import tempfile
     with tempfile.TemporaryDirectory() as tmpdir:

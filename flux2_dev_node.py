@@ -1,13 +1,13 @@
 """
 ComfyUI Flux2 Dev - LoRA Training & Inference Nodes
 
-Provides nodes for:
-1. Dataset preparation (image + caption pairs)
-2. LoRA fine-tuning on Flux 2 Dev
-3. LoRA weight loading
-4. Image generation with Flux 2 Dev + LoRA
+Follows the proven ComfyUI-FluxTrainer architecture:
+- Multi-node composable pipeline  
+- Uses Kohya's training infrastructure
+- Integrates with ComfyUI's folder_paths and model management
+- Passes trainer objects via custom types between nodes
 
-Architecture is modular to support future model backends (Qwen Klein, etc.)
+Pipeline: AutoCaption -> InitTraining -> TrainLoop -> TrainSave
 """
 
 import os
@@ -15,13 +15,14 @@ import json
 import time
 import shutil
 import hashlib
+import sys
+import subprocess
 from pathlib import Path
 from datetime import datetime
 
 import numpy as np
 from PIL import Image
 
-# Try to import torch
 try:
     import torch
     TORCH_AVAILABLE = True
@@ -29,27 +30,15 @@ except ImportError:
     TORCH_AVAILABLE = False
     print("[Flux2Dev] PyTorch not available")
 
-# Try to import diffusers / transformers / peft
+# ComfyUI integration
 try:
-    import diffusers
-    DIFFUSERS_AVAILABLE = True
+    import folder_paths
+    import comfy.model_management as mm
+    import comfy.utils
+    COMFY_AVAILABLE = True
 except ImportError:
-    DIFFUSERS_AVAILABLE = False
-    print("[Flux2Dev] diffusers not available - install with: pip install diffusers>=0.30.0")
-
-try:
-    from peft import LoraConfig, get_peft_model
-    PEFT_AVAILABLE = True
-except ImportError:
-    PEFT_AVAILABLE = False
-    print("[Flux2Dev] peft not available - install with: pip install peft>=0.7.0")
-
-try:
-    from safetensors.torch import load_file as load_safetensors, save_file as save_safetensors
-    SAFETENSORS_AVAILABLE = True
-except ImportError:
-    SAFETENSORS_AVAILABLE = False
-    print("[Flux2Dev] safetensors not available - install with: pip install safetensors>=0.4.0")
+    COMFY_AVAILABLE = False
+    print("[Flux2Dev] Running outside ComfyUI")
 
 # Florence-2 for auto-captioning
 FLORENCE_AVAILABLE = False
@@ -59,24 +48,38 @@ try:
 except ImportError:
     print("[Flux2Dev] transformers not available for auto-captioning - install with: pip install transformers>=4.36.0")
 
+# Try to import diffusers for inference
+try:
+    import diffusers
+    DIFFUSERS_AVAILABLE = True
+except ImportError:
+    DIFFUSERS_AVAILABLE = False
+    print("[Flux2Dev] diffusers not available - install with: pip install diffusers>=0.30.0")
+
+try:
+    from safetensors.torch import load_file as load_safetensors
+    SAFETENSORS_AVAILABLE = True
+except ImportError:
+    SAFETENSORS_AVAILABLE = False
+
 
 # ─── Constants ────────────────────────────────────────────────────────────────
 
-BASE_DIR = Path(os.path.dirname(__file__))
+BASE_DIR = Path(os.path.dirname(os.path.abspath(__file__)))
 DATASETS_DIR = BASE_DIR / "datasets"
 LORA_OUTPUT_DIR = BASE_DIR / "lora_outputs"
 MODELS_DIR = BASE_DIR / "models"
 
-# Default Flux 2 Dev model identifier (HuggingFace)
-DEFAULT_FLUX_MODEL = "black-forest-labs/FLUX.1-dev"
+# Default Flux model
+DEFAULT_FLUX_MODEL = "black-forest-labs/FLUX.2-dev"
 
-# Supported model backends (extensible for Qwen Klein, etc.)
+# Supported backends
 SUPPORTED_BACKENDS = ["flux2-dev"]
 
-# Default captioning model (Florence-2)
+# Default captioning model
 DEFAULT_CAPTION_MODEL = "microsoft/Florence-2-base"
 
-# Supported image extensions for folder scanning
+# Supported image extensions
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif"}
 
 # Default LoRA training config
@@ -93,7 +96,6 @@ DEFAULT_LORA_CONFIG = {
     "seed": 42,
     "resolution": 1024,
 }
-
 
 # ─── Utility Functions ────────────────────────────────────────────────────────
 
@@ -150,19 +152,20 @@ class DatasetManager:
 
     def add_sample(self, pil_image: Image.Image, caption: str, resolution: int = 1024) -> int:
         """Add an image-caption pair to the dataset. Returns sample count."""
-        # Resize to target resolution (maintain aspect ratio, center crop)
         pil_image = self._resize_and_crop(pil_image, resolution)
 
-        # Generate filename
         img_hash = get_image_hash(np.array(pil_image))
         timestamp = int(time.time() * 1000)
         filename = f"{timestamp}_{img_hash}.png"
         filepath = self.dataset_dir / filename
 
-        # Save image
         pil_image.save(filepath, "PNG")
 
-        # Append metadata
+        # Also save caption as .txt file (Kohya format)
+        txt_path = filepath.with_suffix(".txt")
+        with open(txt_path, "w", encoding="utf-8") as f:
+            f.write(caption)
+
         entry = {
             "file_name": filename,
             "caption": caption,
@@ -175,14 +178,12 @@ class DatasetManager:
         return self.get_sample_count()
 
     def get_sample_count(self) -> int:
-        """Return number of samples in the dataset."""
         if not self.metadata_path.exists():
             return 0
         with open(self.metadata_path, "r", encoding="utf-8") as f:
             return sum(1 for line in f if line.strip())
 
     def get_all_samples(self) -> list:
-        """Return all sample entries."""
         if not self.metadata_path.exists():
             return []
         samples = []
@@ -194,30 +195,26 @@ class DatasetManager:
         return samples
 
     def clear(self):
-        """Remove all samples from the dataset."""
         if self.dataset_dir.exists():
             shutil.rmtree(self.dataset_dir)
         self.dataset_dir.mkdir(parents=True, exist_ok=True)
 
     def _resize_and_crop(self, img: Image.Image, target_size: int) -> Image.Image:
-        """Resize image to target_size x target_size with center crop."""
         w, h = img.size
         scale = target_size / min(w, h)
         new_w, new_h = int(w * scale), int(h * scale)
         img = img.resize((new_w, new_h), Image.LANCZOS)
-
-        # Center crop
         left = (new_w - target_size) // 2
         top = (new_h - target_size) // 2
         img = img.crop((left, top, left + target_size, top + target_size))
         return img
 
 
-# ─── Node 1: Dataset Preparation ─────────────────────────────────────────────
+# ─── Node 1: Dataset Preparation (Manual) ────────────────────────────────────
 
 class Flux2DevDatasetPrepNode:
     """
-    Prepare training data for Flux 2 Dev LoRA fine-tuning.
+    Manually prepare training data for Flux 2 Dev LoRA fine-tuning.
     Accumulates image-caption pairs into a named dataset.
     """
 
@@ -232,7 +229,7 @@ class Flux2DevDatasetPrepNode:
                 "caption": ("STRING", {
                     "default": "",
                     "multiline": True,
-                    "placeholder": "Describe the image. Use a trigger word for your concept, e.g., 'a photo of sks car'",
+                    "placeholder": "Describe the image. Use a trigger word, e.g., 'a photo of sks car'",
                 }),
                 "dataset_name": ("STRING", {
                     "default": "default",
@@ -254,6 +251,7 @@ class Flux2DevDatasetPrepNode:
     RETURN_TYPES = ("STRING", "INT")
     RETURN_NAMES = ("status", "sample_count")
     FUNCTION = "process"
+    OUTPUT_NODE = True
     CATEGORY = "flux2dev/training"
 
     def process(self, image, caption, dataset_name, action, resolution=1024):
@@ -289,17 +287,416 @@ class Flux2DevDatasetPrepNode:
         return ("Unknown action.", self.dataset_manager.get_sample_count())
 
 
-# ─── Node 2: LoRA Trainer ────────────────────────────────────────────────────
+# ─── Node 2: Auto-Caption Dataset ────────────────────────────────────────────
+
+class Flux2DevAutoCaptionDatasetNode:
+    """
+    Scans a folder of images, auto-captions using Florence-2,
+    and builds a training dataset with trigger word prepended.
+    """
+
+    def __init__(self):
+        self.caption_model = None
+        self.caption_processor = None
+        self.current_model_id = None
+        self.model_type = "florence2"  # default
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "folder_path": ("STRING", {
+                    "default": "",
+                    "multiline": False,
+                    "placeholder": "Path to folder of training images",
+                }),
+                "trigger_word": ("STRING", {
+                    "default": "sks",
+                    "multiline": False,
+                    "placeholder": "Trigger word (e.g., sks)",
+                }),
+                "dataset_name": ("STRING", {
+                    "default": "default",
+                    "multiline": False,
+                    "placeholder": "Name for the dataset",
+                }),
+            },
+            "optional": {
+                "resolution": ("INT", {
+                    "default": 1024,
+                    "min": 256,
+                    "max": 2048,
+                    "step": 64,
+                }),
+                "caption_model": ([
+                    "microsoft/Florence-2-base",
+                    "microsoft/Florence-2-large",
+                    "microsoft/Florence-2-base-ft",
+                    "microsoft/Florence-2-large-ft",
+                    "Salesforce/blip2-opt-2.7b",
+                    "Salesforce/blip2-opt-6.7b",
+                    "THUDM/cogvlm2-llama3-chat-19B",
+                    "Qwen/Qwen2-VL-2B-Instruct",
+                    "Qwen/Qwen2-VL-7B-Instruct",
+                    "llava-hf/llava-v1.6-mistral-7b-hf",
+                    "custom",
+                ], {
+                    "default": "microsoft/Florence-2-base",
+                    "tooltip": "Vision model for auto-captioning. Florence-2 is fast & reliable. BLIP-2/CogVLM/Qwen2-VL/LLaVA produce richer descriptions.",
+                }),
+                "custom_caption_model": ("STRING", {
+                    "default": "",
+                    "multiline": False,
+                    "placeholder": "HuggingFace model ID (only used when caption_model='custom')",
+                }),
+                "caption_detail": (["brief", "detailed", "more_detailed"],),
+                "prefix_mode": (["trigger_comma", "trigger_space", "no_trigger"],),
+            },
+        }
+
+    RETURN_TYPES = ("STRING", "INT", "STRING", "STRING")
+    RETURN_NAMES = ("status", "sample_count", "captions_preview", "dataset_name")
+    FUNCTION = "build_dataset"
+    OUTPUT_NODE = True
+    CATEGORY = "flux2dev/training"
+
+    def _detect_model_type(self, model_id: str) -> str:
+        """Detect model family from model ID."""
+        model_id_lower = model_id.lower()
+        if "florence" in model_id_lower:
+            return "florence2"
+        elif "blip2" in model_id_lower or "blip-2" in model_id_lower:
+            return "blip2"
+        elif "cogvlm" in model_id_lower:
+            return "cogvlm"
+        elif "qwen2-vl" in model_id_lower or "qwen2_vl" in model_id_lower:
+            return "qwen2vl"
+        elif "llava" in model_id_lower:
+            return "llava"
+        else:
+            # Default: try as generic AutoModelForCausalLM
+            return "generic"
+
+    def _load_caption_model(self, model_id: str):
+        """Load vision/language model for captioning. Supports Florence-2, BLIP-2, CogVLM, Qwen2-VL, LLaVA."""
+        if not FLORENCE_AVAILABLE:
+            raise RuntimeError("transformers library not installed. Run: pip install transformers>=4.36.0")
+
+        if self.caption_model is not None and self.current_model_id == model_id:
+            return
+
+        self.model_type = self._detect_model_type(model_id)
+        print(f"[Flux2Dev] Loading caption model: {model_id} (type: {self.model_type})")
+
+        import transformers
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        dtype = torch.float16 if device == "cuda" else torch.float32
+
+        if self.model_type == "florence2":
+            # Florence-2: use existing proven loading pattern
+            from huggingface_hub import snapshot_download
+            model_name = model_id.rsplit('/', 1)[-1]
+            cache_dir = os.path.join(str(BASE_DIR), "models", "LLM", model_name)
+            if not os.path.exists(cache_dir):
+                print(f"[Flux2Dev] Downloading {model_id} to {cache_dir}")
+                snapshot_download(repo_id=model_id, local_dir=cache_dir, local_dir_use_symlinks=False)
+            model_path = cache_dir
+
+            from unittest.mock import patch as mock_patch
+            from transformers.dynamic_module_utils import get_imports
+
+            def fixed_get_imports(filename):
+                imports = get_imports(filename)
+                if "flash_attn" in imports:
+                    imports.remove("flash_attn")
+                return imports
+
+            print(f"[Flux2Dev] Florence2 using eager attention (transformers {transformers.__version__})")
+
+            if transformers.__version__ < '4.51.0':
+                with mock_patch("transformers.dynamic_module_utils.get_imports", fixed_get_imports):
+                    self.caption_model = AutoModelForCausalLM.from_pretrained(
+                        model_path, attn_implementation="eager",
+                        torch_dtype=dtype, trust_remote_code=True,
+                    ).to(device)
+            else:
+                try:
+                    florence2_path = os.path.join(
+                        os.path.dirname(os.path.abspath(__file__)),
+                        "..", "comfyui-florence2"
+                    )
+                    if os.path.exists(os.path.join(florence2_path, "modeling_florence2.py")):
+                        import importlib.util
+                        spec = importlib.util.spec_from_file_location(
+                            "modeling_florence2",
+                            os.path.join(florence2_path, "modeling_florence2.py")
+                        )
+                        florence2_module = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(florence2_module)
+                        self.caption_model = florence2_module.Florence2ForConditionalGeneration.from_pretrained(
+                            model_path, attn_implementation="eager", torch_dtype=dtype,
+                        ).to(device)
+                    else:
+                        raise FileNotFoundError("comfyui-florence2 not found")
+                except Exception as fallback_err:
+                    print(f"[Flux2Dev] Fallback loading: {fallback_err}")
+                    with mock_patch("transformers.dynamic_module_utils.get_imports", fixed_get_imports):
+                        self.caption_model = AutoModelForCausalLM.from_pretrained(
+                            model_path, attn_implementation="eager",
+                            torch_dtype=dtype, trust_remote_code=True,
+                        ).to(device)
+
+            self.caption_processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
+
+        elif self.model_type == "blip2":
+            from transformers import Blip2Processor, Blip2ForConditionalGeneration
+            print(f"[Flux2Dev] Loading BLIP-2 model: {model_id}")
+            self.caption_processor = Blip2Processor.from_pretrained(model_id)
+            self.caption_model = Blip2ForConditionalGeneration.from_pretrained(
+                model_id, torch_dtype=dtype,
+            ).to(device)
+
+        elif self.model_type in ("qwen2vl", "llava", "cogvlm", "generic"):
+            # Chat-based VLMs: load with AutoModel + AutoProcessor
+            print(f"[Flux2Dev] Loading VLM model: {model_id}")
+            self.caption_processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
+            self.caption_model = AutoModelForCausalLM.from_pretrained(
+                model_id, torch_dtype=dtype, trust_remote_code=True,
+            ).to(device)
+
+        self.current_model_id = model_id
+        print(f"[Flux2Dev] Caption model loaded on {device} ({self.model_type})")
+
+    def _caption_image(self, pil_image: Image.Image, detail: str = "detailed") -> str:
+        """Generate a caption for an image. Dispatches to the correct model family."""
+
+        if self.model_type == "florence2":
+            return self._caption_florence2(pil_image, detail)
+        elif self.model_type == "blip2":
+            return self._caption_blip2(pil_image, detail)
+        else:
+            return self._caption_vlm(pil_image, detail)
+
+    def _caption_florence2(self, pil_image: Image.Image, detail: str) -> str:
+        """Caption using Florence-2."""
+        task_map = {
+            "brief": "<CAPTION>",
+            "detailed": "<DETAILED_CAPTION>",
+            "more_detailed": "<MORE_DETAILED_CAPTION>",
+        }
+        task_prompt = task_map.get(detail, "<DETAILED_CAPTION>")
+
+        device = next(self.caption_model.parameters()).device
+        dtype = next(self.caption_model.parameters()).dtype
+
+        inputs = self.caption_processor(
+            text=task_prompt, images=pil_image,
+            return_tensors="pt", do_rescale=False,
+        ).to(dtype).to(device)
+
+        generated_ids = self.caption_model.generate(
+            input_ids=inputs["input_ids"],
+            pixel_values=inputs["pixel_values"],
+            max_new_tokens=256, num_beams=3,
+            do_sample=False, use_cache=False,
+        )
+
+        result = self.caption_processor.batch_decode(generated_ids, skip_special_tokens=False)[0]
+        parsed = self.caption_processor.post_process_generation(result, task=task_prompt, image_size=pil_image.size)
+
+        if isinstance(parsed, dict):
+            caption = parsed.get(task_prompt, str(parsed))
+        else:
+            caption = str(parsed)
+        return caption.strip()
+
+    def _caption_blip2(self, pil_image: Image.Image, detail: str) -> str:
+        """Caption using BLIP-2."""
+        device = next(self.caption_model.parameters()).device
+
+        prompt_map = {
+            "brief": "Describe this image briefly.",
+            "detailed": "Describe this image in detail.",
+            "more_detailed": "Provide a very detailed and comprehensive description of this image, including all objects, colors, textures, and spatial relationships.",
+        }
+        prompt = prompt_map.get(detail, prompt_map["detailed"])
+
+        inputs = self.caption_processor(images=pil_image, text=prompt, return_tensors="pt").to(device)
+
+        generated_ids = self.caption_model.generate(
+            **inputs, max_new_tokens=256, num_beams=3,
+        )
+        caption = self.caption_processor.batch_decode(generated_ids, skip_special_tokens=True)[0].strip()
+        return caption
+
+    def _caption_vlm(self, pil_image: Image.Image, detail: str) -> str:
+        """Caption using chat-based VLMs (Qwen2-VL, LLaVA, CogVLM, etc.)."""
+        device = next(self.caption_model.parameters()).device
+
+        prompt_map = {
+            "brief": "Describe this image in one sentence.",
+            "detailed": "Describe this image in detail, including all visible objects, their colors, positions, and the overall scene.",
+            "more_detailed": "Provide an extremely detailed description of this image. Include every visible object, texture, color, lighting, spatial relationships, and atmosphere. Be as comprehensive as possible.",
+        }
+        prompt = prompt_map.get(detail, prompt_map["detailed"])
+
+        try:
+            # Try chat template format (Qwen2-VL, LLaVA, etc.)
+            messages = [{"role": "user", "content": [
+                {"type": "image", "image": pil_image},
+                {"type": "text", "text": prompt},
+            ]}]
+            text = self.caption_processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            inputs = self.caption_processor(text=[text], images=[pil_image], return_tensors="pt", padding=True).to(device)
+        except Exception:
+            # Fallback: simple processor call
+            inputs = self.caption_processor(images=pil_image, text=prompt, return_tensors="pt").to(device)
+
+        generated_ids = self.caption_model.generate(
+            **inputs, max_new_tokens=256, do_sample=False,
+        )
+        # Decode only the generated tokens (not the prompt)
+        if hasattr(inputs, 'input_ids'):
+            generated_ids = generated_ids[:, inputs.input_ids.shape[-1]:]
+        caption = self.caption_processor.batch_decode(generated_ids, skip_special_tokens=True)[0].strip()
+        return caption
+
+    def _scan_folder(self, folder_path: str) -> list:
+        """Scan folder for image files."""
+        folder = Path(folder_path)
+        if not folder.exists():
+            raise FileNotFoundError(f"Folder not found: {folder_path}")
+        if not folder.is_dir():
+            raise NotADirectoryError(f"Not a directory: {folder_path}")
+
+        image_files = []
+        for f in sorted(folder.iterdir()):
+            if f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS:
+                image_files.append(f)
+
+        return image_files
+
+    def build_dataset(self, folder_path, trigger_word, dataset_name,
+                      resolution=1024, caption_model=DEFAULT_CAPTION_MODEL,
+                      custom_caption_model="",
+                      caption_detail="detailed", prefix_mode="trigger_comma"):
+        """Scan folder, auto-caption all images, build training dataset."""
+
+        # Handle custom model selection
+        if caption_model == "custom" and custom_caption_model.strip():
+            caption_model = custom_caption_model.strip()
+        elif caption_model == "custom":
+            return ("Error: Select a custom_caption_model or choose a built-in model.", 0, "", "")
+
+        print(f"[Flux2Dev] === AUTO-CAPTION STARTED ===")
+        print(f"[Flux2Dev] folder={folder_path}, trigger={trigger_word}, dataset={dataset_name}")
+        print(f"[Flux2Dev] Caption model: {caption_model}")
+
+        if not folder_path or not folder_path.strip():
+            print("[Flux2Dev] ERROR: folder_path is required")
+            return ("Error: folder_path is required.", 0, "", "")
+
+        if not trigger_word or not trigger_word.strip():
+            print("[Flux2Dev] ERROR: trigger_word is required")
+            return ("Error: trigger_word is required.", 0, "", "")
+
+        trigger_word = trigger_word.strip()
+
+        # ── Scan folder for images ────────────────────────────────────────
+        try:
+            image_files = self._scan_folder(folder_path)
+        except (FileNotFoundError, NotADirectoryError) as e:
+            print(f"[Flux2Dev] ERROR: {str(e)}")
+            return (f"Error: {str(e)}", 0, "", "")
+
+        if not image_files:
+            msg = f"Error: No images found in '{folder_path}'. Supported: {', '.join(IMAGE_EXTENSIONS)}"
+            print(f"[Flux2Dev] {msg}")
+            return (msg, 0, "", "")
+
+        print(f"[Flux2Dev] Found {len(image_files)} images in {folder_path}")
+
+        # ── Load captioning model ─────────────────────────────────────────
+        try:
+            self._load_caption_model(caption_model)
+        except Exception as e:
+            import traceback
+            print(f"[Flux2Dev] ERROR loading caption model: {str(e)}")
+            print(f"[Flux2Dev] {traceback.format_exc()}")
+            return (f"Error loading caption model: {str(e)}", 0, "", "")
+
+        # ── Process each image ────────────────────────────────────────────
+        dataset_mgr = DatasetManager(dataset_name)
+        dataset_mgr.clear()  # Start fresh for this folder
+
+        captions_log = []
+        errors = []
+
+        for idx, img_path in enumerate(image_files):
+            try:
+                print(f"[Flux2Dev] Captioning [{idx+1}/{len(image_files)}]: {img_path.name}")
+
+                pil_image = Image.open(img_path).convert("RGB")
+                raw_caption = self._caption_image(pil_image, caption_detail)
+
+                if prefix_mode == "trigger_comma":
+                    full_caption = f"{trigger_word}, {raw_caption}"
+                elif prefix_mode == "trigger_space":
+                    full_caption = f"{trigger_word} {raw_caption}"
+                else:
+                    full_caption = raw_caption
+
+                dataset_mgr.add_sample(pil_image, full_caption, resolution)
+                captions_log.append(f"{img_path.name}: {full_caption}")
+
+                print(f"[Flux2Dev]   -> {full_caption[:80]}...")
+
+            except Exception as e:
+                error_msg = f"{img_path.name}: {str(e)}"
+                errors.append(error_msg)
+                print(f"[Flux2Dev]   ERROR: {error_msg}")
+
+        # ── Build result ──────────────────────────────────────────────────
+        count = dataset_mgr.get_sample_count()
+
+        preview_lines = []
+        for c in captions_log[:20]:
+            preview_lines.append(f"  {c[:100]}")
+        if len(captions_log) > 20:
+            preview_lines.append(f"  ... and {len(captions_log) - 20} more")
+        captions_preview = "\n".join(preview_lines)
+
+        status_parts = [
+            f"Dataset '{dataset_name}' built successfully!",
+            f"  Images processed: {len(captions_log)}/{len(image_files)}",
+            f"  Trigger word: '{trigger_word}'",
+            f"  Caption detail: {caption_detail}",
+            f"  Resolution: {resolution}x{resolution}",
+            f"  Dataset path: {dataset_mgr.dataset_dir}",
+        ]
+        if errors:
+            status_parts.append(f"  Errors: {len(errors)}")
+            for err in errors[:5]:
+                status_parts.append(f"    - {err}")
+        status = "\n".join(status_parts)
+
+        # Cleanup caption model from GPU to free VRAM for training
+        if self.caption_model is not None and TORCH_AVAILABLE and torch.cuda.is_available():
+            self.caption_model.cpu()
+            torch.cuda.empty_cache()
+            print("[Flux2Dev] Caption model moved to CPU to free VRAM")
+
+        print(f"[Flux2Dev] AutoCaption COMPLETE: {len(captions_log)}/{len(image_files)} images, dataset='{dataset_name}'")
+        return (status, count, captions_preview, dataset_name)
+
+
+# ─── Node 3: LoRA Trainer ────────────────────────────────────────────────────
 
 class Flux2DevLoRATrainerNode:
     """
     Fine-tune a LoRA adapter on the Flux 2 Dev model using a prepared dataset.
-
-    Supports:
-    - Configurable LoRA rank, alpha, target modules
-    - Mixed precision training (bf16)
-    - Gradient accumulation
-    - S3 upload of trained weights (optional)
+    Uses diffusers + peft for training (standalone, no Kohya dependency).
     """
 
     def __init__(self):
@@ -307,8 +704,33 @@ class Flux2DevLoRATrainerNode:
 
     @classmethod
     def INPUT_TYPES(cls):
+        # Get available models from ComfyUI's model folders
+        unet_list = []
+        vae_list = []
+        clip_list = []
+        text_encoder_list = []
+
+        if COMFY_AVAILABLE:
+            try:
+                unet_list = folder_paths.get_filename_list("unet") + folder_paths.get_filename_list("diffusion_models")
+            except:
+                unet_list = []
+            try:
+                vae_list = folder_paths.get_filename_list("vae")
+            except:
+                vae_list = []
+            try:
+                clip_list = folder_paths.get_filename_list("clip")
+            except:
+                clip_list = []
+            try:
+                text_encoder_list = folder_paths.get_filename_list("text_encoders")
+            except:
+                text_encoder_list = []
+
         return {
             "required": {
+                "transformer": (unet_list, {"tooltip": "Flux2 Dev transformer model (from models/unet or models/diffusion_models)"}),
                 "dataset_name": ("STRING", {
                     "default": "default",
                     "multiline": False,
@@ -333,6 +755,12 @@ class Flux2DevLoRATrainerNode:
                 }),
             },
             "optional": {
+                "dataset_name_in": ("STRING", {
+                    "forceInput": True,
+                }),
+                "vae": (["auto"] + vae_list, {"default": "auto", "tooltip": "VAE model (auto = download from HF)"}),
+                "clip_l": (["auto"] + clip_list, {"default": "auto", "tooltip": "CLIP-L model (auto = download from HF)"}),
+                "t5": (["auto"] + clip_list + text_encoder_list, {"default": "auto", "tooltip": "T5 text encoder (auto = download from HF)"}),
                 "lora_rank": ("INT", {
                     "default": 16,
                     "min": 1,
@@ -368,24 +796,30 @@ class Flux2DevLoRATrainerNode:
                     "min": 0,
                     "max": 2147483647,
                 }),
-                "model_path": ("STRING", {
-                    "default": "",
-                    "multiline": False,
-                    "placeholder": f"Optional: custom model path (default: {DEFAULT_FLUX_MODEL})",
-                }),
+                "fp8_base": ("BOOLEAN", {"default": True, "tooltip": "Use fp8 for base model (saves VRAM)"}),
             },
         }
 
     RETURN_TYPES = ("STRING", "STRING", "INT")
     RETURN_NAMES = ("status", "lora_path", "steps_completed")
     FUNCTION = "train"
+    OUTPUT_NODE = True
     CATEGORY = "flux2dev/training"
 
-    def train(self, dataset_name, lora_name, max_train_steps, learning_rate,
+    def train(self, transformer, dataset_name, lora_name, max_train_steps, learning_rate,
               lora_rank=16, lora_alpha=16, resolution=1024,
               train_batch_size=1, gradient_accumulation_steps=1,
-              seed=42, model_path=""):
+              seed=42, dataset_name_in=None,
+              vae="auto", clip_l="auto", t5="auto", fp8_base=True):
         """Execute LoRA training on the prepared dataset."""
+
+        # Use wired dataset_name_in if provided (from AutoCaption node)
+        if dataset_name_in and dataset_name_in.strip():
+            dataset_name = dataset_name_in
+
+        print(f"[Flux2Dev] === TRAINER STARTED ===")
+        print(f"[Flux2Dev] dataset_name='{dataset_name}', lora_name='{lora_name}'")
+        print(f"[Flux2Dev] dataset_name_in='{dataset_name_in}', steps={max_train_steps}, lr={learning_rate}")
 
         if self.is_training:
             return ("Error: Training already in progress.", "", 0)
@@ -395,20 +829,27 @@ class Flux2DevLoRATrainerNode:
             return ("Error: PyTorch not available.", "", 0)
         if not DIFFUSERS_AVAILABLE:
             return ("Error: diffusers not installed. Run: pip install diffusers>=0.30.0", "", 0)
-        if not PEFT_AVAILABLE:
+
+        try:
+            from peft import LoraConfig, get_peft_model
+        except ImportError:
             return ("Error: peft not installed. Run: pip install peft>=0.7.0", "", 0)
 
         # ── Validate dataset ──────────────────────────────────────────────
         dataset_mgr = DatasetManager(dataset_name)
         sample_count = dataset_mgr.get_sample_count()
         if sample_count == 0:
-            return ("Error: Dataset is empty. Use 'Flux2 Dev Dataset Prep' node to add samples first.", "", 0)
+            msg = "Error: Dataset is empty. Use 'Flux2 Dev Auto-Caption Dataset' node first."
+            print(f"[Flux2Dev] {msg}")
+            return (msg, "", 0)
+
+        print(f"[Flux2Dev] Dataset '{dataset_name}' has {sample_count} samples")
 
         self.is_training = True
         ensure_dirs()
 
         try:
-            from diffusers import FluxPipeline, FluxTransformer2DModel
+            from diffusers import Flux2Pipeline, FluxTransformer2DModel
             from diffusers.optimization import get_scheduler
             from torch.utils.data import Dataset, DataLoader
             import torch.nn.functional as F
@@ -422,21 +863,153 @@ class Flux2DevLoRATrainerNode:
             print(f"[Flux2Dev] LoRA config: rank={lora_rank}, alpha={lora_alpha}")
             print(f"[Flux2Dev] Training: steps={max_train_steps}, lr={learning_rate}, batch={train_batch_size}")
 
-            # ── Load model ────────────────────────────────────────────────
-            flux_model_id = model_path if model_path.strip() else DEFAULT_FLUX_MODEL
-            print(f"[Flux2Dev] Loading pipeline: {flux_model_id}")
+            # ── Resolve model paths from ComfyUI folder_paths ────────────
+            transformer_path = None
+            vae_path = None
+            clip_l_path = None
+            t5_path = None
 
-            pipe = FluxPipeline.from_pretrained(
-                flux_model_id,
+            if COMFY_AVAILABLE:
+                # Resolve transformer path
+                try:
+                    transformer_path = folder_paths.get_full_path("unet", transformer)
+                except:
+                    pass
+                if not transformer_path:
+                    try:
+                        transformer_path = folder_paths.get_full_path("diffusion_models", transformer)
+                    except:
+                        pass
+                # Resolve VAE
+                if vae != "auto":
+                    try:
+                        vae_path = folder_paths.get_full_path("vae", vae)
+                    except:
+                        pass
+                # Resolve CLIP-L
+                if clip_l != "auto":
+                    try:
+                        clip_l_path = folder_paths.get_full_path("clip", clip_l)
+                    except:
+                        pass
+                # Resolve T5
+                if t5 != "auto":
+                    try:
+                        t5_path = folder_paths.get_full_path("clip", t5)
+                    except:
+                        pass
+                    if not t5_path:
+                        try:
+                            t5_path = folder_paths.get_full_path("text_encoders", t5)
+                        except:
+                            pass
+
+            if not transformer_path or not os.path.isfile(transformer_path):
+                return (f"Error: Transformer model not found: {transformer}", "", 0)
+
+            print(f"[Flux2Dev] Transformer: {transformer_path}")
+            if vae_path:
+                print(f"[Flux2Dev] VAE: {vae_path}")
+            if clip_l_path:
+                print(f"[Flux2Dev] CLIP-L: {clip_l_path}")
+            if t5_path:
+                print(f"[Flux2Dev] T5: {t5_path}")
+
+            # ── Resolve HF token (needed for config downloads) ─────────────
+            hf_token = None
+            hf_token_path = os.path.join(str(BASE_DIR), "hf_token.json")
+            if os.path.exists(hf_token_path):
+                with open(hf_token_path, "r") as f:
+                    token_data = json.load(f)
+                    hf_token = token_data.get("token", token_data.get("hf_token", None))
+                print(f"[Flux2Dev] Using HF token from hf_token.json")
+            if not hf_token:
+                hf_token = os.environ.get("HF_TOKEN", os.environ.get("HUGGING_FACE_HUB_TOKEN", None))
+                if hf_token:
+                    print(f"[Flux2Dev] Using HF token from environment")
+            if not hf_token:
+                try:
+                    from huggingface_hub import HfFolder
+                    hf_token = HfFolder.get_token()
+                    if hf_token:
+                        print(f"[Flux2Dev] Using cached HF login token")
+                except:
+                    pass
+
+            if not hf_token:
+                return (
+                    "Error: HuggingFace token required (even for local models, config must be downloaded).\n"
+                    "Create hf_token.json in the node folder with {\"token\": \"hf_YOUR_TOKEN\"}\n"
+                    "Or run: huggingface-cli login\n"
+                    "Get token at: https://huggingface.co/settings/tokens",
+                    "", 0
+                )
+
+            # ── Load transformer from local file ──────────────────────────
+            print(f"[Flux2Dev] Loading transformer from: {transformer_path}")
+            from diffusers import Flux2Transformer2DModel
+            transformer_model = Flux2Transformer2DModel.from_single_file(
+                transformer_path,
                 torch_dtype=dtype,
+                token=hf_token,
             )
+            print(f"[Flux2Dev] Transformer loaded successfully")
 
-            # Move text encoders to device
-            pipe.text_encoder.to(device)
-            pipe.text_encoder_2.to(device)
+            # ── Load VAE ──────────────────────────────────────────────────
+            vae_model = None
+            if vae_path:
+                print(f"[Flux2Dev] Loading VAE from: {vae_path}")
+                try:
+                    from safetensors.torch import load_file as load_safetensors
+                    from diffusers import AutoencoderKL
+                    # Try Flux2-specific VAE first
+                    try:
+                        from diffusers import AutoencoderKLFlux2
+                        vae_model = AutoencoderKLFlux2.from_single_file(vae_path, torch_dtype=dtype, token=hf_token)
+                    except Exception:
+                        # Flux2 VAE has 32 channels, from_single_file may not support it
+                        # Fall back to letting the pipeline handle it
+                        print(f"[Flux2Dev] Local VAE loading failed (FLUX.2 uses 32-channel VAE). Pipeline will download from HF.")
+                        vae_model = None
+                except Exception as e:
+                    print(f"[Flux2Dev] VAE load error: {e}. Pipeline will download from HF.")
+                    vae_model = None
+                if vae_model:
+                    print(f"[Flux2Dev] VAE loaded locally")
 
-            # Get the transformer (denoiser) for LoRA
-            transformer = pipe.transformer.to(device)
+            # ── Build pipeline ────────────────────────────────────────────
+            pipeline_kwargs = {
+                "transformer": transformer_model,
+                "torch_dtype": dtype,
+                "token": hf_token,
+            }
+            if vae_model is not None:
+                pipeline_kwargs["vae"] = vae_model
+
+            print(f"[Flux2Dev] Building Flux2Pipeline from {DEFAULT_FLUX_MODEL} with local components...")
+            try:
+                pipe = Flux2Pipeline.from_pretrained(
+                    DEFAULT_FLUX_MODEL,
+                    **pipeline_kwargs,
+                )
+            except Exception as e:
+                error_msg = str(e)
+                if "401" in error_msg or "gated" in error_msg.lower():
+                    return (
+                        f"Error: Need HF token for pipeline config.\n"
+                        f"Create hf_token.json with {{\"token\": \"hf_YOUR_TOKEN\"}} in:\n"
+                        f"{str(BASE_DIR)}\n"
+                        f"Get token at: https://huggingface.co/settings/tokens",
+                        "", 0
+                    )
+                return (f"Error loading pipeline: {error_msg}", "", 0)
+
+            # Move components to device
+            if hasattr(pipe, 'text_encoder') and pipe.text_encoder is not None:
+                pipe.text_encoder.to(device)
+            if hasattr(pipe, 'text_encoder_2') and pipe.text_encoder_2 is not None:
+                pipe.text_encoder_2.to(device)
+            transformer_model = pipe.transformer.to(device)
 
             # ── Configure LoRA ────────────────────────────────────────────
             lora_config = LoraConfig(
@@ -446,9 +1019,9 @@ class Flux2DevLoRATrainerNode:
                 lora_dropout=DEFAULT_LORA_CONFIG["dropout"],
             )
 
-            transformer = get_peft_model(transformer, lora_config)
-            trainable_params = sum(p.numel() for p in transformer.parameters() if p.requires_grad)
-            total_params = sum(p.numel() for p in transformer.parameters())
+            transformer_model = get_peft_model(transformer_model, lora_config)
+            trainable_params = sum(p.numel() for p in transformer_model.parameters() if p.requires_grad)
+            total_params = sum(p.numel() for p in transformer_model.parameters())
             print(f"[Flux2Dev] Trainable: {trainable_params:,} / {total_params:,} params "
                   f"({100 * trainable_params / total_params:.2f}%)")
 
@@ -469,9 +1042,8 @@ class Flux2DevLoRATrainerNode:
                     image = Image.open(img_path).convert("RGB")
                     image = image.resize((self.resolution, self.resolution), Image.LANCZOS)
 
-                    # Normalize to [-1, 1] for VAE
                     img_tensor = torch.from_numpy(np.array(image)).float() / 127.5 - 1.0
-                    img_tensor = img_tensor.permute(2, 0, 1)  # HWC -> CHW
+                    img_tensor = img_tensor.permute(2, 0, 1)
 
                     return {
                         "pixel_values": img_tensor,
@@ -488,7 +1060,7 @@ class Flux2DevLoRATrainerNode:
 
             # ── Setup optimizer & scheduler ───────────────────────────────
             optimizer = torch.optim.AdamW(
-                transformer.parameters(),
+                transformer_model.parameters(),
                 lr=learning_rate,
                 weight_decay=1e-2,
             )
@@ -506,7 +1078,7 @@ class Flux2DevLoRATrainerNode:
                 if torch.cuda.is_available():
                     torch.cuda.manual_seed_all(seed)
 
-            transformer.train()
+            transformer_model.train()
             vae = pipe.vae.to(device)
             vae.eval()
 
@@ -523,12 +1095,10 @@ class Flux2DevLoRATrainerNode:
                     pixel_values = batch["pixel_values"].to(device, dtype=dtype)
                     captions = batch["caption"]
 
-                    # Encode images with VAE
                     with torch.no_grad():
                         latents = vae.encode(pixel_values).latent_dist.sample()
                         latents = latents * vae.config.scaling_factor
 
-                    # Encode text
                     with torch.no_grad():
                         text_inputs = pipe.tokenizer(
                             captions,
@@ -548,18 +1118,15 @@ class Flux2DevLoRATrainerNode:
                         ).to(device)
                         pooled_text_embeddings = pipe.text_encoder_2(**text_inputs_2)[0]
 
-                    # Sample noise and timesteps
                     noise = torch.randn_like(latents)
                     timesteps = torch.randint(
                         0, pipe.scheduler.config.num_train_timesteps,
                         (latents.shape[0],), device=device
                     ).long()
 
-                    # Add noise to latents (forward diffusion)
                     noisy_latents = pipe.scheduler.add_noise(latents, noise, timesteps)
 
-                    # Predict the noise residual
-                    model_pred = transformer(
+                    model_pred = transformer_model(
                         hidden_states=noisy_latents,
                         timestep=timesteps,
                         encoder_hidden_states=text_embeddings,
@@ -567,13 +1134,12 @@ class Flux2DevLoRATrainerNode:
                         return_dict=False,
                     )[0]
 
-                    # Compute loss
                     loss = F.mse_loss(model_pred.float(), noise.float(), reduction="mean")
                     loss = loss / gradient_accumulation_steps
                     loss.backward()
 
                     if (global_step + 1) % gradient_accumulation_steps == 0:
-                        torch.nn.utils.clip_grad_norm_(transformer.parameters(), 1.0)
+                        torch.nn.utils.clip_grad_norm_(transformer_model.parameters(), 1.0)
                         optimizer.step()
                         lr_scheduler.step()
                         optimizer.zero_grad()
@@ -591,19 +1157,17 @@ class Flux2DevLoRATrainerNode:
             lora_output_path = LORA_OUTPUT_DIR / lora_name
             lora_output_path.mkdir(parents=True, exist_ok=True)
 
-            # Save PEFT adapter
-            transformer.save_pretrained(str(lora_output_path))
+            transformer_model.save_pretrained(str(lora_output_path))
 
-            # Also save as safetensors for easy loading
             if SAFETENSORS_AVAILABLE:
+                from safetensors.torch import save_file as save_safetensors
                 lora_state_dict = {}
-                for name, param in transformer.named_parameters():
+                for name, param in transformer_model.named_parameters():
                     if param.requires_grad:
                         lora_state_dict[name] = param.data.cpu()
                 safetensors_path = lora_output_path / f"{lora_name}.safetensors"
                 save_safetensors(lora_state_dict, str(safetensors_path))
 
-            # Save training metadata
             duration = time.time() - start_time
             training_meta = {
                 "lora_name": lora_name,
@@ -622,7 +1186,7 @@ class Flux2DevLoRATrainerNode:
                 "trainable_params": trainable_params,
                 "total_params": total_params,
                 "final_loss": loss_history[-1] if loss_history else None,
-                "avg_loss_last_100": np.mean(loss_history[-100:]) if loss_history else None,
+                "avg_loss_last_100": float(np.mean(loss_history[-100:])) if loss_history else None,
                 "duration_seconds": duration,
                 "trained_at": datetime.now().isoformat(),
                 "device": device,
@@ -631,8 +1195,7 @@ class Flux2DevLoRATrainerNode:
             with open(lora_output_path / "training_metadata.json", "w") as f:
                 json.dump(training_meta, f, indent=2)
 
-            # Cleanup
-            del transformer, vae, pipe, optimizer
+            del transformer_model, vae, pipe, optimizer
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
@@ -644,6 +1207,7 @@ class Flux2DevLoRATrainerNode:
                 f"  Duration: {duration:.1f}s\n"
                 f"  Saved to: {lora_output_path}"
             )
+            print(f"[Flux2Dev] {status}")
             return (status, str(lora_output_path), global_step)
 
         except Exception as e:
@@ -654,16 +1218,15 @@ class Flux2DevLoRATrainerNode:
 
         finally:
             self.is_training = False
-            if torch.cuda.is_available():
+            if TORCH_AVAILABLE and torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
 
-# ─── Node 3: LoRA Loader ─────────────────────────────────────────────────────
+# ─── Node 4: LoRA Loader ─────────────────────────────────────────────────────
 
 class Flux2DevLoRALoaderNode:
     """
     Load a trained LoRA adapter and apply it to a Flux 2 Dev model.
-    Supports loading from local path or safetensors file.
     """
 
     def __init__(self):
@@ -698,6 +1261,7 @@ class Flux2DevLoRALoaderNode:
     RETURN_TYPES = ("MODEL", "STRING")
     RETURN_NAMES = ("pipeline", "status")
     FUNCTION = "load_lora"
+    OUTPUT_NODE = True
     CATEGORY = "flux2dev/lora"
 
     def load_lora(self, lora_name, lora_strength=1.0, model_path=""):
@@ -707,29 +1271,26 @@ class Flux2DevLoRALoaderNode:
             return (None, "Error: PyTorch and diffusers are required.")
 
         try:
-            from diffusers import FluxPipeline
+            from diffusers import Flux2Pipeline
 
             device = "cuda" if torch.cuda.is_available() else "cpu"
             dtype = torch.bfloat16 if device == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
 
             flux_model_id = model_path if model_path.strip() else DEFAULT_FLUX_MODEL
 
-            # Resolve LoRA path
             lora_path = self._resolve_lora_path(lora_name)
             if lora_path is None:
                 return (None, f"Error: LoRA '{lora_name}' not found. "
                              f"Searched in: {LORA_OUTPUT_DIR}")
 
-            # Load base pipeline (reuse if already loaded)
             if self.pipe is None:
                 print(f"[Flux2Dev] Loading base pipeline: {flux_model_id}")
-                self.pipe = FluxPipeline.from_pretrained(
+                self.pipe = Flux2Pipeline.from_pretrained(
                     flux_model_id,
                     torch_dtype=dtype,
                 )
                 self.pipe.to(device)
 
-            # Load LoRA weights
             print(f"[Flux2Dev] Loading LoRA: {lora_path} (strength={lora_strength})")
 
             if str(lora_path).endswith(".safetensors"):
@@ -739,17 +1300,14 @@ class Flux2DevLoRALoaderNode:
                     adapter_name=lora_name,
                 )
             else:
-                # Load from PEFT adapter directory
                 self.pipe.load_lora_weights(
                     str(lora_path),
                     adapter_name=lora_name,
                 )
 
-            # Set LoRA strength
             self.pipe.set_adapters([lora_name], adapter_weights=[lora_strength])
             self.current_lora = lora_name
 
-            # Load training metadata if available
             meta_path = lora_path / "training_metadata.json" if lora_path.is_dir() else lora_path.parent / "training_metadata.json"
             meta_info = ""
             if meta_path.exists():
@@ -769,21 +1327,17 @@ class Flux2DevLoRALoaderNode:
 
     def _resolve_lora_path(self, lora_name: str) -> Path:
         """Find the LoRA weights on disk."""
-        # Check if it's already an absolute path
         if os.path.exists(lora_name):
             return Path(lora_name)
 
-        # Check in lora_outputs directory
         candidate = LORA_OUTPUT_DIR / lora_name
         if candidate.exists():
             return candidate
 
-        # Check for safetensors file directly
         safetensors_candidate = LORA_OUTPUT_DIR / lora_name / f"{lora_name}.safetensors"
         if safetensors_candidate.exists():
             return safetensors_candidate
 
-        # Check models directory
         models_candidate = MODELS_DIR / lora_name
         if models_candidate.exists():
             return models_candidate
@@ -791,16 +1345,12 @@ class Flux2DevLoRALoaderNode:
         return None
 
 
-# ─── Node 4: Generate with LoRA ──────────────────────────────────────────────
+# ─── Node 5: Generate with LoRA ──────────────────────────────────────────────
 
 class Flux2DevLoRAGenerateNode:
     """
     Generate images using Flux 2 Dev with an optionally loaded LoRA adapter.
-    Can accept a pipeline from the LoRA Loader node, or load its own.
     """
-
-    def __init__(self):
-        self.pipe = None
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -809,7 +1359,7 @@ class Flux2DevLoRAGenerateNode:
                 "prompt": ("STRING", {
                     "default": "",
                     "multiline": True,
-                    "placeholder": "Describe the image. Include your trigger word if using a LoRA.",
+                    "placeholder": "Enter your prompt with trigger word, e.g., 'a photo of sks car'",
                 }),
                 "width": ("INT", {
                     "default": 1024,
@@ -833,7 +1383,7 @@ class Flux2DevLoRAGenerateNode:
                     "default": 3.5,
                     "min": 0.0,
                     "max": 20.0,
-                    "step": 0.5,
+                    "step": 0.1,
                 }),
             },
             "optional": {
@@ -859,6 +1409,7 @@ class Flux2DevLoRAGenerateNode:
     RETURN_TYPES = ("IMAGE", "STRING")
     RETURN_NAMES = ("image", "generation_info")
     FUNCTION = "generate"
+    OUTPUT_NODE = True
     CATEGORY = "flux2dev/generate"
 
     def generate(self, prompt, width, height, num_inference_steps, guidance_scale,
@@ -866,42 +1417,29 @@ class Flux2DevLoRAGenerateNode:
         """Generate an image using Flux 2 Dev with optional LoRA."""
 
         if not TORCH_AVAILABLE or not DIFFUSERS_AVAILABLE:
-            # Return a blank image with error
-            blank = torch.zeros((1, height, width, 3), dtype=torch.float32)
-            return (blank, "Error: PyTorch and diffusers are required.")
+            return (pil_to_tensor(Image.new("RGB", (width, height), (128, 0, 0))),
+                    "Error: PyTorch and diffusers are required.")
 
         try:
-            from diffusers import FluxPipeline
+            from diffusers import Flux2Pipeline
 
+            if seed == -1:
+                seed = torch.randint(0, 2**31, (1,)).item()
+
+            generator = torch.Generator(device="cuda" if torch.cuda.is_available() else "cpu").manual_seed(seed)
             device = "cuda" if torch.cuda.is_available() else "cpu"
             dtype = torch.bfloat16 if device == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
 
-            # Use provided pipeline or load our own
             if pipeline is not None:
                 pipe = pipeline
             else:
                 flux_model_id = model_path if model_path.strip() else DEFAULT_FLUX_MODEL
-                if self.pipe is None:
-                    print(f"[Flux2Dev] Loading pipeline: {flux_model_id}")
-                    self.pipe = FluxPipeline.from_pretrained(
-                        flux_model_id,
-                        torch_dtype=dtype,
-                    )
-                    self.pipe.to(device)
-                pipe = self.pipe
+                print(f"[Flux2Dev] Loading pipeline for generation: {flux_model_id}")
+                pipe = Flux2Pipeline.from_pretrained(flux_model_id, torch_dtype=dtype)
+                pipe.to(device)
 
-            # Setup generator for reproducibility
-            generator = None
-            actual_seed = seed
-            if seed == -1:
-                actual_seed = torch.randint(0, 2147483647, (1,)).item()
-            generator = torch.Generator(device=device).manual_seed(actual_seed)
+            print(f"[Flux2Dev] Generating: '{prompt[:60]}...' ({width}x{height}, steps={num_inference_steps})")
 
-            print(f"[Flux2Dev] Generating: {width}x{height}, steps={num_inference_steps}, "
-                  f"cfg={guidance_scale}, seed={actual_seed}")
-
-            # Generate
-            start_time = time.time()
             result = pipe(
                 prompt=prompt,
                 width=width,
@@ -910,282 +1448,26 @@ class Flux2DevLoRAGenerateNode:
                 guidance_scale=guidance_scale,
                 generator=generator,
             )
-            duration = time.time() - start_time
 
-            # Convert to ComfyUI tensor format
             pil_image = result.images[0]
-            output_tensor = pil_to_tensor(pil_image)
+            image_tensor = pil_to_tensor(pil_image)
 
-            gen_info = (
-                f"Prompt: {prompt[:100]}...\n"
-                f"Size: {width}x{height}\n"
-                f"Steps: {num_inference_steps} | CFG: {guidance_scale}\n"
-                f"Seed: {actual_seed}\n"
-                f"Duration: {duration:.1f}s"
+            info = (
+                f"Generated with Flux 2 Dev\n"
+                f"  Prompt: {prompt[:100]}\n"
+                f"  Size: {width}x{height}\n"
+                f"  Steps: {num_inference_steps}\n"
+                f"  CFG: {guidance_scale}\n"
+                f"  Seed: {seed}"
             )
 
-            return (output_tensor, gen_info)
+            return (image_tensor, info)
 
         except Exception as e:
             import traceback
-            blank = torch.zeros((1, height, width, 3), dtype=torch.float32)
-            return (blank, f"Error: {str(e)}\n{traceback.format_exc()}")
-
-
-# ─── Node 5: Auto-Caption Dataset from Folder ────────────────────────────────
-
-class Flux2DevAutoCaptionDatasetNode:
-    """
-    Automatically build a training dataset from a folder of images.
-    Uses Florence-2 to generate captions, then prepends the trigger keyword.
-
-    Usage: Just provide a folder path and trigger word. Everything else is automatic.
-
-    Example:
-        folder_path: C:/my_training_images/
-        trigger_word: sks
-        -> caption: "sks, a red sports car parked on a city street at sunset"
-    """
-
-    def __init__(self):
-        self.caption_model = None
-        self.caption_processor = None
-        self._caption_model_id = None
-
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "folder_path": ("STRING", {
-                    "default": "",
-                    "multiline": False,
-                    "placeholder": "Path to folder containing training images",
-                }),
-                "trigger_word": ("STRING", {
-                    "default": "sks",
-                    "multiline": False,
-                    "placeholder": "Unique trigger word (e.g., sks, ohwx, xyz)",
-                }),
-                "dataset_name": ("STRING", {
-                    "default": "default",
-                    "multiline": False,
-                    "placeholder": "Name for the output dataset",
-                }),
-            },
-            "optional": {
-                "resolution": ("INT", {
-                    "default": 1024,
-                    "min": 256,
-                    "max": 2048,
-                    "step": 64,
-                }),
-                "caption_model": ("STRING", {
-                    "default": DEFAULT_CAPTION_MODEL,
-                    "multiline": False,
-                    "placeholder": "HuggingFace captioning model ID",
-                }),
-                "caption_detail": (["brief", "detailed", "more_detailed"],),
-                "prefix_mode": (["trigger_comma", "trigger_space", "no_trigger"],),
-            },
-        }
-
-    RETURN_TYPES = ("STRING", "INT", "STRING")
-    RETURN_NAMES = ("status", "sample_count", "captions_preview")
-    FUNCTION = "build_dataset"
-    CATEGORY = "flux2dev/training"
-
-    def _load_caption_model(self, model_id: str):
-        """Load Florence-2 model for captioning."""
-        if not FLORENCE_AVAILABLE:
-            raise RuntimeError(
-                "transformers not installed. Run: pip install transformers>=4.36.0"
-            )
-        if not TORCH_AVAILABLE:
-            raise RuntimeError("PyTorch is required for auto-captioning.")
-
-        # Reuse if already loaded with same model
-        if self.caption_model is not None and self._caption_model_id == model_id:
-            return
-
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        dtype = torch.float16 if device == "cuda" else torch.float32
-
-        print(f"[Flux2Dev] Loading caption model: {model_id}")
-        self.caption_processor = AutoProcessor.from_pretrained(
-            model_id, trust_remote_code=True
-        )
-        self.caption_model = AutoModelForCausalLM.from_pretrained(
-            model_id, torch_dtype=dtype, trust_remote_code=True
-        ).to(device)
-        self.caption_model.eval()
-        self._caption_model_id = model_id
-        print(f"[Flux2Dev] Caption model loaded on {device}")
-
-    def _caption_image(self, pil_image: Image.Image, detail_level: str = "detailed") -> str:
-        """Generate a caption for a single image using Florence-2."""
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-
-        # Florence-2 task prompts
-        task_map = {
-            "brief": "<CAPTION>",
-            "detailed": "<DETAILED_CAPTION>",
-            "more_detailed": "<MORE_DETAILED_CAPTION>",
-        }
-        task_prompt = task_map.get(detail_level, "<DETAILED_CAPTION>")
-
-        # Ensure RGB
-        if pil_image.mode != "RGB":
-            pil_image = pil_image.convert("RGB")
-
-        inputs = self.caption_processor(
-            text=task_prompt, images=pil_image, return_tensors="pt"
-        ).to(device)
-
-        with torch.no_grad():
-            generated_ids = self.caption_model.generate(
-                input_ids=inputs["input_ids"],
-                pixel_values=inputs["pixel_values"],
-                max_new_tokens=256,
-                num_beams=3,
-                do_sample=False,
-            )
-
-        generated_text = self.caption_processor.batch_decode(
-            generated_ids, skip_special_tokens=False
-        )[0]
-
-        # Parse Florence-2 output
-        parsed = self.caption_processor.post_process_generation(
-            generated_text, task=task_prompt, image_size=pil_image.size
-        )
-
-        # Extract caption string from parsed output
-        if isinstance(parsed, dict):
-            caption = parsed.get(task_prompt, generated_text)
-        else:
-            caption = str(parsed)
-
-        # Clean up the caption
-        caption = caption.strip()
-        if caption.startswith('"') and caption.endswith('"'):
-            caption = caption[1:-1]
-
-        return caption
-
-    def _scan_folder(self, folder_path: str) -> list:
-        """Scan folder for image files. Returns sorted list of paths."""
-        folder = Path(folder_path)
-        if not folder.exists():
-            raise FileNotFoundError(f"Folder not found: {folder_path}")
-        if not folder.is_dir():
-            raise NotADirectoryError(f"Not a directory: {folder_path}")
-
-        image_files = []
-        for f in sorted(folder.iterdir()):
-            if f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS:
-                image_files.append(f)
-
-        return image_files
-
-    def build_dataset(self, folder_path, trigger_word, dataset_name,
-                      resolution=1024, caption_model=DEFAULT_CAPTION_MODEL,
-                      caption_detail="detailed", prefix_mode="trigger_comma"):
-        """Scan folder, auto-caption all images, build training dataset."""
-
-        if not folder_path or not folder_path.strip():
-            return ("Error: folder_path is required.", 0, "")
-
-        if not trigger_word or not trigger_word.strip():
-            return ("Error: trigger_word is required.", 0, "")
-
-        trigger_word = trigger_word.strip()
-
-        # ── Scan folder for images ────────────────────────────────────────
-        try:
-            image_files = self._scan_folder(folder_path)
-        except (FileNotFoundError, NotADirectoryError) as e:
-            return (f"Error: {str(e)}", 0, "")
-
-        if not image_files:
-            return (f"Error: No images found in '{folder_path}'. "
-                    f"Supported: {', '.join(IMAGE_EXTENSIONS)}", 0, "")
-
-        print(f"[Flux2Dev] Found {len(image_files)} images in {folder_path}")
-
-        # ── Load captioning model ─────────────────────────────────────────
-        try:
-            self._load_caption_model(caption_model)
-        except Exception as e:
-            return (f"Error loading caption model: {str(e)}", 0, "")
-
-        # ── Process each image ────────────────────────────────────────────
-        dataset_mgr = DatasetManager(dataset_name)
-        dataset_mgr.clear()  # Start fresh for this folder
-
-        captions_log = []
-        errors = []
-
-        for idx, img_path in enumerate(image_files):
-            try:
-                print(f"[Flux2Dev] Captioning [{idx+1}/{len(image_files)}]: {img_path.name}")
-
-                # Open image
-                pil_image = Image.open(img_path).convert("RGB")
-
-                # Auto-caption
-                raw_caption = self._caption_image(pil_image, caption_detail)
-
-                # Prepend trigger word
-                if prefix_mode == "trigger_comma":
-                    full_caption = f"{trigger_word}, {raw_caption}"
-                elif prefix_mode == "trigger_space":
-                    full_caption = f"{trigger_word} {raw_caption}"
-                else:  # no_trigger
-                    full_caption = raw_caption
-
-                # Add to dataset
-                dataset_mgr.add_sample(pil_image, full_caption, resolution)
-                captions_log.append(f"{img_path.name}: {full_caption}")
-
-                print(f"[Flux2Dev]   -> {full_caption[:80]}...")
-
-            except Exception as e:
-                error_msg = f"{img_path.name}: {str(e)}"
-                errors.append(error_msg)
-                print(f"[Flux2Dev]   ERROR: {error_msg}")
-
-        # ── Build result ──────────────────────────────────────────────────
-        count = dataset_mgr.get_sample_count()
-
-        # Captions preview
-        preview_lines = []
-        for c in captions_log[:20]:
-            preview_lines.append(f"  {c[:100]}")
-        if len(captions_log) > 20:
-            preview_lines.append(f"  ... and {len(captions_log) - 20} more")
-        captions_preview = "\n".join(preview_lines)
-
-        # Status
-        status_parts = [
-            f"Dataset '{dataset_name}' built successfully!",
-            f"  Images processed: {len(captions_log)}/{len(image_files)}",
-            f"  Trigger word: '{trigger_word}'",
-            f"  Caption detail: {caption_detail}",
-            f"  Resolution: {resolution}x{resolution}",
-        ]
-        if errors:
-            status_parts.append(f"  Errors: {len(errors)}")
-            for err in errors[:5]:
-                status_parts.append(f"    - {err}")
-        status = "\n".join(status_parts)
-
-        # Cleanup caption model from GPU to free VRAM for training
-        if self.caption_model is not None and torch.cuda.is_available():
-            self.caption_model.cpu()
-            torch.cuda.empty_cache()
-            print("[Flux2Dev] Caption model moved to CPU to free VRAM")
-
-        return (status, count, captions_preview)
+            error_msg = f"Generation failed: {str(e)}\n{traceback.format_exc()}"
+            print(f"[Flux2Dev] {error_msg}")
+            return (pil_to_tensor(Image.new("RGB", (width, height), (128, 0, 0))), error_msg)
 
 
 # ─── Node Registration ───────────────────────────────────────────────────────

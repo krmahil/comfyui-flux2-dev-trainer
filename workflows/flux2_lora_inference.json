@@ -1,5 +1,5 @@
 {
-    "last_node_id": 4,
+    "last_node_id": 3,
     "last_link_id": 2,
     "nodes": [
         {
@@ -28,7 +28,7 @@
                 {
                     "name": "status",
                     "type": "STRING",
-                    "links": [],
+                    "links": null,
                     "slot_index": 1
                 }
             ],
@@ -41,9 +41,7 @@
                 "my_flux2_lora",
                 1.0,
                 ""
-            ],
-            "color": "#2a363b",
-            "bgcolor": "#3f5159"
+            ]
         },
         {
             "id": 2,
@@ -53,8 +51,8 @@
                 200
             ],
             "size": [
-                400,
-                320
+                420,
+                340
             ],
             "flags": {},
             "order": 1,
@@ -71,7 +69,7 @@
                 {
                     "name": "generation_info",
                     "type": "STRING",
-                    "links": [],
+                    "links": null,
                     "slot_index": 1
                 }
             ],
@@ -87,16 +85,15 @@
                 "Node name for S&R": "Flux2DevLoRAGenerate"
             },
             "widgets_values": [
-                "a photo of sks car, red sports car on a winding mountain road at golden hour, dramatic lighting, cinematic composition, 8k",
+                "a photo of sks, red sports car on a mountain road at golden hour, cinematic, 8k",
                 1024,
                 1024,
                 28,
                 3.5,
                 -1,
+                "",
                 ""
-            ],
-            "color": "#2a363b",
-            "bgcolor": "#3f5159"
+            ]
         },
         {
             "id": 3,
@@ -124,36 +121,6 @@
             "properties": {
                 "Node name for S&R": "PreviewImage"
             }
-        },
-        {
-            "id": 4,
-            "type": "SaveImage",
-            "pos": [
-                1100,
-                650
-            ],
-            "size": [
-                400,
-                80
-            ],
-            "flags": {},
-            "order": 3,
-            "mode": 0,
-            "inputs": [
-                {
-                    "name": "images",
-                    "type": "IMAGE",
-                    "link": null
-                }
-            ],
-            "outputs": [],
-            "title": "4. Save (Optional)",
-            "properties": {
-                "Node name for S&R": "SaveImage"
-            },
-            "widgets_values": [
-                "flux2_lora_output"
-            ]
         }
     ],
     "links": [
@@ -176,15 +143,15 @@
     ],
     "groups": [
         {
-            "title": "Flux2 Dev LoRA Inference Pipeline",
+            "title": "Flux2 Dev LoRA Inference - Load LoRA -> Generate -> Preview",
             "bounding": [
                 60,
                 100,
                 1480,
-                520
+                540
             ],
             "color": "#3f789e",
-            "font_size": 24
+            "font_size": 22
         }
     ],
     "config": {},
@@ -195,10 +162,6 @@
                 0,
                 0
             ]
-        },
-        "info": {
-            "name": "Flux2 Dev LoRA Inference",
-            "description": "Generate images using Flux 2 Dev with a trained LoRA adapter.\n\nSteps:\n1. Set your LoRA name in the Loader node\n2. Adjust LoRA strength (0.0-2.0) to control effect intensity\n3. Write your prompt including the trigger word\n4. Adjust dimensions, steps, and guidance scale\n5. Run to generate!\n\nTips:\n- Always include your trigger word in the prompt\n- LoRA strength 0.7-1.0 usually works best\n- Use seed -1 for random, or set a specific seed to reproduce\n- Higher guidance (5-7) for strict prompt following\n- Lower guidance (2-3.5) for more creative results"
         }
     },
     "version": 0.4

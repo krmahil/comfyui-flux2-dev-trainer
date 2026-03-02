@@ -1,5 +1,5 @@
 {
-    "last_node_id": 6,
+    "last_node_id": 5,
     "last_link_id": 3,
     "nodes": [
         {
@@ -10,8 +10,8 @@
                 200
             ],
             "size": [
-                400,
-                280
+                420,
+                300
             ],
             "flags": {},
             "order": 0,
@@ -20,20 +20,28 @@
                 {
                     "name": "status",
                     "type": "STRING",
-                    "links": [],
+                    "links": null,
                     "slot_index": 0
                 },
                 {
                     "name": "sample_count",
                     "type": "INT",
-                    "links": [],
+                    "links": null,
                     "slot_index": 1
                 },
                 {
                     "name": "captions_preview",
                     "type": "STRING",
-                    "links": [],
+                    "links": null,
                     "slot_index": 2
+                },
+                {
+                    "name": "dataset_name",
+                    "type": "STRING",
+                    "links": [
+                        1
+                    ],
+                    "slot_index": 3
                 }
             ],
             "inputs": [],
@@ -57,12 +65,12 @@
             "id": 2,
             "type": "Flux2DevLoRATrainer",
             "pos": [
-                100,
-                560
+                620,
+                200
             ],
             "size": [
-                400,
-                380
+                420,
+                420
             ],
             "flags": {},
             "order": 1,
@@ -71,39 +79,49 @@
                 {
                     "name": "status",
                     "type": "STRING",
-                    "links": [],
+                    "links": null,
                     "slot_index": 0
                 },
                 {
                     "name": "lora_path",
                     "type": "STRING",
-                    "links": [],
+                    "links": null,
                     "slot_index": 1
                 },
                 {
                     "name": "steps_completed",
                     "type": "INT",
-                    "links": [],
+                    "links": null,
                     "slot_index": 2
                 }
             ],
-            "inputs": [],
+            "inputs": [
+                {
+                    "name": "dataset_name_in",
+                    "type": "STRING",
+                    "link": 1
+                }
+            ],
             "title": "Step 2: Train LoRA",
             "properties": {
                 "Node name for S&R": "Flux2DevLoRATrainer"
             },
             "widgets_values": [
+                "flux2_dev_fp8mixed.safetensors",
                 "my_concept",
                 "my_concept_lora",
                 1000,
                 0.0001,
+                "auto",
+                "auto",
+                "auto",
                 16,
                 16,
                 1024,
                 1,
                 1,
                 42,
-                ""
+                true
             ],
             "color": "#232",
             "bgcolor": "#353"
@@ -112,8 +130,8 @@
             "id": 3,
             "type": "Flux2DevLoRALoader",
             "pos": [
-                600,
-                200
+                100,
+                700
             ],
             "size": [
                 400,
@@ -127,14 +145,14 @@
                     "name": "pipeline",
                     "type": "MODEL",
                     "links": [
-                        1
+                        2
                     ],
                     "slot_index": 0
                 },
                 {
                     "name": "status",
                     "type": "STRING",
-                    "links": [],
+                    "links": null,
                     "slot_index": 1
                 }
             ],
@@ -156,11 +174,11 @@
             "type": "Flux2DevLoRAGenerate",
             "pos": [
                 600,
-                460
+                700
             ],
             "size": [
-                400,
-                320
+                420,
+                340
             ],
             "flags": {},
             "order": 3,
@@ -170,7 +188,6 @@
                     "name": "image",
                     "type": "IMAGE",
                     "links": [
-                        2,
                         3
                     ],
                     "slot_index": 0
@@ -178,7 +195,7 @@
                 {
                     "name": "generation_info",
                     "type": "STRING",
-                    "links": [],
+                    "links": null,
                     "slot_index": 1
                 }
             ],
@@ -186,7 +203,7 @@
                 {
                     "name": "pipeline",
                     "type": "MODEL",
-                    "link": 1
+                    "link": 2
                 }
             ],
             "title": "Step 4: Generate with LoRA",
@@ -200,6 +217,7 @@
                 28,
                 3.5,
                 -1,
+                "",
                 ""
             ],
             "color": "#322",
@@ -209,42 +227,15 @@
             "id": 5,
             "type": "PreviewImage",
             "pos": [
-                1100,
-                200
+                1120,
+                700
             ],
             "size": [
                 500,
-                500
+                400
             ],
             "flags": {},
             "order": 4,
-            "mode": 0,
-            "inputs": [
-                {
-                    "name": "images",
-                    "type": "IMAGE",
-                    "link": 2
-                }
-            ],
-            "outputs": [],
-            "title": "Preview Result",
-            "properties": {
-                "Node name for S&R": "PreviewImage"
-            }
-        },
-        {
-            "id": 6,
-            "type": "SaveImage",
-            "pos": [
-                1100,
-                750
-            ],
-            "size": [
-                400,
-                80
-            ],
-            "flags": {},
-            "order": 5,
             "mode": 0,
             "inputs": [
                 {
@@ -254,18 +245,23 @@
                 }
             ],
             "outputs": [],
-            "title": "Save Output",
+            "title": "Preview Result",
             "properties": {
-                "Node name for S&R": "SaveImage"
-            },
-            "widgets_values": [
-                "flux2_lora_gen"
-            ]
+                "Node name for S&R": "PreviewImage"
+            }
         }
     ],
     "links": [
         [
             1,
+            1,
+            3,
+            2,
+            0,
+            "STRING"
+        ],
+        [
+            2,
             3,
             0,
             4,
@@ -273,55 +269,36 @@
             "MODEL"
         ],
         [
-            2,
-            4,
-            0,
-            5,
-            0,
-            "IMAGE"
-        ],
-        [
             3,
             4,
             0,
-            6,
+            5,
             0,
             "IMAGE"
         ]
     ],
     "groups": [
         {
-            "title": "TRAINING (Run First)",
+            "title": "TRAINING: Auto-Caption -> Train LoRA",
             "bounding": [
-                60,
-                100,
-                480,
-                850
+                80,
+                120,
+                1000,
+                540
             ],
             "color": "#3a6b35",
-            "font_size": 22
+            "font_size": 20
         },
         {
-            "title": "INFERENCE (Run After Training)",
+            "title": "INFERENCE: Load LoRA -> Generate -> Preview",
             "bounding": [
-                560,
-                100,
-                480,
-                720
+                80,
+                620,
+                1580,
+                460
             ],
             "color": "#6b3535",
-            "font_size": 22
-        },
-        {
-            "title": "OUTPUT",
-            "bounding": [
-                1060,
-                100,
-                580,
-                760
-            ],
-            "color": "#35536b",
-            "font_size": 22
+            "font_size": 20
         }
     ],
     "config": {},
@@ -332,10 +309,6 @@
                 0,
                 0
             ]
-        },
-        "info": {
-            "name": "Flux2 Dev Complete Pipeline",
-            "description": "End-to-end LoRA training and inference pipeline for Flux 2 Dev.\n\nWorkflow:\n1. Auto-Caption: Point to your image folder + set trigger word\n2. Train: Fine-tune a LoRA adapter on your captioned dataset\n3. Load: Load the trained LoRA weights\n4. Generate: Create new images using your trigger word\n\nQuick Start:\n- Replace 'C:/path/to/your/images' with your actual image folder\n- Replace 'sks' with your chosen trigger word\n- Run Step 1 first, then Step 2\n- After training, run Steps 3-4 for generation\n\nRecommended Settings:\n- Images: 10-50 high quality, consistent subject\n- Steps: 500 for quick test, 1000-2000 for production\n- Learning Rate: 1e-4 (default), 5e-5 for subtle changes\n- LoRA Rank: 16 (default), 32 for more capacity\n- Guidance: 3.5 (balanced), 5-7 (strict prompt following)"
         }
     },
     "version": 0.4
