@@ -858,7 +858,11 @@ class Flux2DevLoRATrainerNode:
             device = "cuda" if torch.cuda.is_available() else "cpu"
             dtype = torch.bfloat16 if device == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
 
-            print(f"[Flux2Dev] Starting LoRA training on device: {device}, dtype: {dtype}")
+            # fp8 dtype for the base transformer weights (halves VRAM vs bf16)
+            fp8_dtype = torch.float8_e4m3fn if (fp8_base and device == "cuda"
+                                                and hasattr(torch, "float8_e4m3fn")) else dtype
+
+            print(f"[Flux2Dev] Starting LoRA training on device: {device}, dtype: {dtype}, transformer dtype: {fp8_dtype}")
             print(f"[Flux2Dev] Dataset: {dataset_name} ({sample_count} samples)")
             print(f"[Flux2Dev] LoRA config: rank={lora_rank}, alpha={lora_alpha}")
             print(f"[Flux2Dev] Training: steps={max_train_steps}, lr={learning_rate}, batch={train_batch_size}")
@@ -946,11 +950,13 @@ class Flux2DevLoRATrainerNode:
                 )
 
             # ── Load transformer from local file ──────────────────────────
-            print(f"[Flux2Dev] Loading transformer from: {transformer_path}")
+            # Load in fp8 when fp8_base=True so the weights stay quantized
+            # on CPU and move to GPU at ~12 GB instead of ~24 GB (bf16).
+            print(f"[Flux2Dev] Loading transformer from: {transformer_path} (dtype={fp8_dtype})")
             from diffusers import Flux2Transformer2DModel
             transformer_model = Flux2Transformer2DModel.from_single_file(
                 transformer_path,
-                torch_dtype=dtype,
+                torch_dtype=fp8_dtype,
                 token=hf_token,
             )
             print(f"[Flux2Dev] Transformer loaded successfully")
@@ -1062,6 +1068,14 @@ class Flux2DevLoRATrainerNode:
             )
 
             transformer_model = get_peft_model(transformer_model, lora_config)
+
+            # fp8 tensors cannot accumulate gradients — cast only the trainable
+            # LoRA adapter parameters to bf16 so they can be updated normally.
+            if fp8_dtype != dtype:
+                for name, param in transformer_model.named_parameters():
+                    if param.requires_grad:
+                        param.data = param.data.to(dtype)
+
             trainable_params = sum(p.numel() for p in transformer_model.parameters() if p.requires_grad)
             total_params = sum(p.numel() for p in transformer_model.parameters())
             print(f"[Flux2Dev] Trainable: {trainable_params:,} / {total_params:,} params "
