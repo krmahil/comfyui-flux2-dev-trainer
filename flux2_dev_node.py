@@ -849,7 +849,7 @@ class Flux2DevLoRATrainerNode:
         ensure_dirs()
 
         try:
-            from diffusers import Flux2Pipeline, FluxTransformer2DModel
+            from diffusers import FluxPipeline, FluxTransformer2DModel
             from diffusers.optimization import get_scheduler
             from torch.utils.data import Dataset, DataLoader
             import torch.nn.functional as F
@@ -953,8 +953,7 @@ class Flux2DevLoRATrainerNode:
             # Load in fp8 when fp8_base=True so the weights stay quantized
             # on CPU and move to GPU at ~12 GB instead of ~24 GB (bf16).
             print(f"[Flux2Dev] Loading transformer from: {transformer_path} (dtype={fp8_dtype})")
-            from diffusers import Flux2Transformer2DModel
-            transformer_model = Flux2Transformer2DModel.from_single_file(
+            transformer_model = FluxTransformer2DModel.from_single_file(
                 transformer_path,
                 torch_dtype=fp8_dtype,
                 token=hf_token,
@@ -1027,16 +1026,10 @@ class Flux2DevLoRATrainerNode:
             transformer_model = transformer_model.to(device)
 
             # ── Build pipeline ────────────────────────────────────────────
-            # Pass ignore_patterns so from_pretrained skips downloading the
-            # heavy transformer/VAE/text-encoder weight files that we already
-            # have locally.  Only config files, tokenizers, and scheduler are
-            # fetched from HF (a few MB at most).
             pipeline_kwargs = {
                 "transformer": transformer_model,
                 "torch_dtype": dtype,
                 "token": hf_token,
-                "ignore_patterns": ["**/transformer/**", "**/vae/**",
-                                    "**/text_encoder/**", "**/text_encoder_2/**"],
             }
             if vae_model is not None:
                 pipeline_kwargs["vae"] = vae_model
@@ -1045,10 +1038,13 @@ class Flux2DevLoRATrainerNode:
             if t5_model is not None:
                 pipeline_kwargs["text_encoder_2"] = t5_model
 
-            print(f"[Flux2Dev] Building Flux2Pipeline (fetching only config/tokenizer from HF)...")
+            # Use FluxPipeline (FLUX.1-dev) — the fp8mixed file is FLUX.1-dev.
+            # DEFAULT_FLUX_MODEL points to FLUX.2 which uses a different arch.
+            flux1_dev_model = "black-forest-labs/FLUX.1-dev"
+            print(f"[Flux2Dev] Building FluxPipeline from {flux1_dev_model}...")
             try:
-                pipe = Flux2Pipeline.from_pretrained(
-                    DEFAULT_FLUX_MODEL,
+                pipe = FluxPipeline.from_pretrained(
+                    flux1_dev_model,
                     **pipeline_kwargs,
                 )
             except Exception as e:
