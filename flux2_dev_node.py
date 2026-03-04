@@ -1152,6 +1152,16 @@ class Flux2DevLoRATrainerNode:
             # VAE and text encoders stay on CPU; only the transformer is on GPU.
             vae = pipe.vae.to("cpu")
             vae.eval()
+            # FrozenDict doesn't support attribute access — use dict lookup.
+            # FLUX.2 uses scaling_factor=0.3611, shift_factor=0.1159.
+            vae_config = vae.config if hasattr(vae.config, 'get') else vae.config
+            vae_scaling_factor = (vae_config.get("scaling_factor", 0.3611)
+                                  if hasattr(vae_config, 'get')
+                                  else getattr(vae_config, 'scaling_factor', 0.3611))
+            vae_shift_factor = (vae_config.get("shift_factor", 0.1159)
+                                if hasattr(vae_config, 'get')
+                                else getattr(vae_config, 'shift_factor', 0.1159))
+            print(f"[Flux2Dev] VAE scaling_factor={vae_scaling_factor}, shift_factor={vae_shift_factor}")
 
             global_step = 0
             loss_history = []
@@ -1167,9 +1177,10 @@ class Flux2DevLoRATrainerNode:
                     captions = batch["caption"]
 
                     with torch.no_grad():
-                        # Encode on CPU, then move latents to GPU
+                        # Encode on CPU, then move latents to GPU.
+                        # FLUX.2 VAE: latents = (sample - shift_factor) * scaling_factor
                         latents = vae.encode(pixel_values).latent_dist.sample()
-                        latents = (latents * vae.config.scaling_factor).to(device, dtype=dtype)
+                        latents = ((latents - vae_shift_factor) * vae_scaling_factor).to(device, dtype=dtype)
 
                     with torch.no_grad():
                         # Run text encoders on CPU, move embeddings to GPU
