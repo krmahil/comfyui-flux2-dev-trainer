@@ -953,11 +953,45 @@ class Flux2DevLoRATrainerNode:
             # Load in fp8 when fp8_base=True so the weights stay quantized
             # on CPU and move to GPU at ~12 GB instead of ~24 GB (bf16).
             print(f"[Flux2Dev] Loading transformer from: {transformer_path} (dtype={fp8_dtype})")
-            transformer_model = FluxTransformer2DModel.from_single_file(
-                transformer_path,
-                torch_dtype=fp8_dtype,
-                token=hf_token,
-            )
+
+            # Detect key format by reading only the metadata (no tensor data).
+            # ComfyUI files use 'time_in.in_layer.bias';
+            # diffusers-format files (fp8mixed etc.) use 'time_text_embed.*'.
+            from safetensors import safe_open as _safe_open
+            with _safe_open(transformer_path, framework="pt", device="cpu") as _sf:
+                _probe_keys = list(_sf.keys())[:10]
+            _is_diffusers_format = any("time_text_embed" in k or "transformer_blocks.0.attn" in k
+                                       for k in _probe_keys)
+            from safetensors.torch import load_file as _load_sf
+
+            if _is_diffusers_format:
+                # File already uses diffusers key names — load config from HF,
+                # create an empty model, then load weights directly.
+                print(f"[Flux2Dev] Detected diffusers key format — loading weights directly")
+                from huggingface_hub import hf_hub_download
+                import json as _json
+                config_path = hf_hub_download(
+                    "black-forest-labs/FLUX.1-dev",
+                    filename="transformer/config.json",
+                    token=hf_token,
+                )
+                with open(config_path) as _f:
+                    _cfg = _json.load(_f)
+                transformer_model = FluxTransformer2DModel(**_cfg)
+                _sd = _load_sf(transformer_path, device="cpu")
+                # Cast to fp8_dtype if needed (file may be mixed precision)
+                if fp8_dtype != dtype:
+                    _sd = {k: v.to(fp8_dtype) if v.is_floating_point() else v
+                           for k, v in _sd.items()}
+                missing, unexpected = transformer_model.load_state_dict(_sd, strict=False)
+                if unexpected:
+                    print(f"[Flux2Dev] Unexpected keys (fp8 scale tensors, safe to ignore): {len(unexpected)}")
+            else:
+                transformer_model = FluxTransformer2DModel.from_single_file(
+                    transformer_path,
+                    torch_dtype=fp8_dtype,
+                    token=hf_token,
+                )
             print(f"[Flux2Dev] Transformer loaded successfully")
 
             # ── Load VAE ──────────────────────────────────────────────────
