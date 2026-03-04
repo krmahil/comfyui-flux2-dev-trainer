@@ -1007,6 +1007,20 @@ class Flux2DevLoRATrainerNode:
                     print(f"[Flux2Dev] T5 load error: {e}. Pipeline will download from HF.")
                     t5_model = None
 
+            # ── Free all ComfyUI-cached models from VRAM before training ──
+            # ComfyUI keeps the inference pipeline loaded in VRAM between runs.
+            # We must evict everything to make room for the training transformer.
+            if COMFY_AVAILABLE:
+                print(f"[Flux2Dev] Unloading ComfyUI models from VRAM...")
+                mm.unload_all_models()
+                mm.soft_empty_cache()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                torch.cuda.synchronize()
+                free_gb = torch.cuda.mem_get_info()[0] / 1024**3
+                total_gb = torch.cuda.mem_get_info()[1] / 1024**3
+                print(f"[Flux2Dev] VRAM after cleanup: {free_gb:.1f} GB free / {total_gb:.1f} GB total")
+
             # ── Move transformer to GPU now (before pipeline construction) ──
             # We keep text encoders and VAE on CPU to save VRAM.
             print(f"[Flux2Dev] Moving transformer to {device}...")
