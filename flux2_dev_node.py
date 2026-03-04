@@ -954,20 +954,28 @@ class Flux2DevLoRATrainerNode:
             # on CPU and move to GPU at ~12 GB instead of ~24 GB (bf16).
             print(f"[Flux2Dev] Loading transformer from: {transformer_path} (dtype={fp8_dtype})")
 
-            # Detect key format by reading only the metadata (no tensor data).
-            # ComfyUI files use 'time_in.in_layer.bias';
-            # diffusers-format files (fp8mixed etc.) use 'time_text_embed.*'.
+            # Detect key format by scanning ALL metadata keys (no tensor data loaded).
+            # ComfyUI/original FLUX format uses keys like 'time_in.in_layer.bias'.
+            # Diffusers format uses keys like 'time_text_embed.timestep_embedder.*'.
             from safetensors import safe_open as _safe_open
-            with _safe_open(transformer_path, framework="pt", device="cpu") as _sf:
-                _probe_keys = list(_sf.keys())[:10]
-            _is_diffusers_format = any("time_text_embed" in k or "transformer_blocks.0.attn" in k
-                                       for k in _probe_keys)
             from safetensors.torch import load_file as _load_sf
+            with _safe_open(transformer_path, framework="pt", device="cpu") as _sf:
+                _all_keys = list(_sf.keys())
+            _is_comfyui_format = any(k == "time_in.in_layer.bias" or k == "time_in.in_layer.weight"
+                                     for k in _all_keys)
+            print(f"[Flux2Dev] Key format: {'ComfyUI' if _is_comfyui_format else 'diffusers'} "
+                  f"({len(_all_keys)} keys total)")
 
-            if _is_diffusers_format:
+            if _is_comfyui_format:
+                transformer_model = FluxTransformer2DModel.from_single_file(
+                    transformer_path,
+                    torch_dtype=fp8_dtype,
+                    token=hf_token,
+                )
+            else:
                 # File already uses diffusers key names — load config from HF,
                 # create an empty model, then load weights directly.
-                print(f"[Flux2Dev] Detected diffusers key format — loading weights directly")
+                print(f"[Flux2Dev] Loading diffusers-format weights directly...")
                 from huggingface_hub import hf_hub_download
                 import json as _json
                 config_path = hf_hub_download(
@@ -985,13 +993,7 @@ class Flux2DevLoRATrainerNode:
                            for k, v in _sd.items()}
                 missing, unexpected = transformer_model.load_state_dict(_sd, strict=False)
                 if unexpected:
-                    print(f"[Flux2Dev] Unexpected keys (fp8 scale tensors, safe to ignore): {len(unexpected)}")
-            else:
-                transformer_model = FluxTransformer2DModel.from_single_file(
-                    transformer_path,
-                    torch_dtype=fp8_dtype,
-                    token=hf_token,
-                )
+                    print(f"[Flux2Dev] Ignored {len(unexpected)} unexpected keys (fp8 scale tensors)")
             print(f"[Flux2Dev] Transformer loaded successfully")
 
             # ── Load VAE ──────────────────────────────────────────────────
